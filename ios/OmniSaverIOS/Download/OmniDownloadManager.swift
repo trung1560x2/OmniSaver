@@ -1,5 +1,6 @@
 import Foundation
 import Photos
+import UIKit
 
 @MainActor
 final class OmniDownloadManager: ObservableObject {
@@ -13,6 +14,7 @@ final class OmniDownloadManager: ObservableObject {
     @Published var progress: Double = 0.0
     @Published var statusMessage: String = ""
     @Published var downloadedItems: [DownloadedItem] = []
+    @Published var lastPhotoPermissionDenied: Bool = false
 
     private init() {
         ensureDownloadsDirectoryExists()
@@ -294,7 +296,8 @@ final class OmniDownloadManager: ObservableObject {
             let videoRequest = try buildConfiguredRequest(
                 urlString: option.url,
                 platform: mediaInfo.platform,
-                customHeaders: option.customHeaders
+                customHeaders: option.customHeaders,
+                mediaType: .video
             )
             try await downloadFileWithProgress(request: videoRequest, destination: tempVideo) { [weak self] frac in
                 Task { @MainActor in
@@ -311,7 +314,8 @@ final class OmniDownloadManager: ObservableObject {
             if let audioRequest = try? buildConfiguredRequest(
                 urlString: pairedAudioUrl,
                 platform: mediaInfo.platform,
-                customHeaders: option.customHeaders
+                customHeaders: option.customHeaders,
+                mediaType: .audio
             ) {
                 do {
                     try await downloadFileWithProgress(request: audioRequest, destination: tempAudio) { [weak self] frac in
@@ -356,7 +360,8 @@ final class OmniDownloadManager: ObservableObject {
             let request = try buildConfiguredRequest(
                 urlString: option.url,
                 platform: mediaInfo.platform,
-                customHeaders: option.customHeaders
+                customHeaders: option.customHeaders,
+                mediaType: option.mediaType
             )
             try await downloadFileWithProgress(request: request, destination: tempSingle) { [weak self] frac in
                 Task { @MainActor in
@@ -368,6 +373,40 @@ final class OmniDownloadManager: ObservableObject {
 
             try? fm.removeItem(at: finalFile)
             try fm.moveItem(at: tempSingle, to: finalFile)
+
+            if option.mediaType == .image {
+                let data = try Data(contentsOf: finalFile)
+                let prefixStr = String(decoding: data.prefix(256), as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                if prefixStr.hasPrefix("<!doctype") || prefixStr.hasPrefix("<html") || prefixStr.hasPrefix("<head") ||
+                    prefixStr.contains("<!doctype html") || prefixStr.contains("<html") {
+                    try? fm.removeItem(at: finalFile)
+                    throw NSError(
+                        domain: "OmniDownloadManager",
+                        code: -4,
+                        userInfo: [NSLocalizedDescriptionKey: "Máy chủ yêu cầu đăng nhập hoặc chặn tải ảnh này. Hãy mở Trình duyệt Riêng tư để đăng nhập lại."]
+                    )
+                }
+
+                guard let image = UIImage(data: data) else {
+                    try? fm.removeItem(at: finalFile)
+                    throw NSError(
+                        domain: "OmniDownloadManager",
+                        code: -5,
+                        userInfo: [NSLocalizedDescriptionKey: "Dữ liệu tải về không phải tệp ảnh hợp lệ."]
+                    )
+                }
+
+                let isJpeg = data.count >= 2 && data[0] == 0xFF && data[1] == 0xD8
+                let isPng = data.count >= 4 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47
+                if !isJpeg && !isPng {
+                    if let jpegData = image.jpegData(compressionQuality: 0.95) {
+                        try jpegData.write(to: finalFile, options: .atomic)
+                    }
+                }
+            }
+
             progress = min(0.99, progressStart + 0.97 * progressSpan)
         }
 
@@ -464,17 +503,50 @@ final class OmniDownloadManager: ObservableObject {
         return String(format: "%05d", hash % 100_000)
     }
 
-    private func buildSafeFileName(mediaInfo: ExtractedMediaInfo, option: MediaOption) -> String {
-        let rawTitle = mediaInfo.title
-            .replacingOccurrences(of: #"[^A-Za-z0-9_]+"#, with: "_", options: .regularExpression)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
-        let clippedTitle = String(rawTitle.prefix(28)).trimmingCharacters(in: CharacterSet(charactersIn: "_"))
-        let safeTitle = clippedTitle.isEmpty ? "media" : clippedTitle
+    private func foldVietnameseToAscii(_ text: String) -> String {
+        let replacedD = text
+            .replacingOccurrences(of: "đ", with: "d")
+            .replacingOccurrences(of: "Đ", with: "D")
+        return replacedD.applyingTransform(.stripDiacritics, reverse: false) ?? replacedD
+    }
 
-        let rawQuality = option.qualityLabel
-            .replacingOccurrences(of: #"[^A-Za-z0-9_]+"#, with: "_", options: .regularExpression)
+    private func buildSafeFileName(mediaInfo: ExtractedMediaInfo, option: MediaOption) -> String {
+        let platformPrefix: String = {
+            switch mediaInfo.platform {
+            case .facebook: return "Facebook"
+            case .instagram: return "Instagram"
+            case .tiktok: return "TikTok"
+            case .xTwitter: return "X"
+            case .threads: return "Threads"
+            case .unknown: return "Other"
+            }
+        }()
+
+        let foldedTitle = foldVietnameseToAscii(mediaInfo.title)
+        let rawTitle = foldedTitle
+            .replacingOccurrences(of: #"[^A-Za-z0-9]+"#, with: "_", options: .regularExpression)
             .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
-        let safeQuality = rawQuality.isEmpty ? option.mediaType.rawValue.lowercased() : String(rawQuality.prefix(20))
+        let clippedTitle = String(rawTitle.prefix(32)).trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        let safeTitle = clippedTitle.isEmpty ? "Media" : clippedTitle
+
+        let strippedQuality = option.qualityLabel.replacingOccurrences(
+            of: #"\s*\((?:MP4|JPG|JPEG|PNG|M4A|MP3|Cover)\)\s*$"#,
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        let foldedQuality = foldVietnameseToAscii(strippedQuality)
+        let rawQuality = foldedQuality
+            .replacingOccurrences(of: #"[^A-Za-z0-9]+"#, with: "_", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        let clippedQuality = String(rawQuality.prefix(26)).trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        let qualityFallback: String = {
+            switch option.mediaType {
+            case .video: return "Video"
+            case .image: return "Anh"
+            case .audio: return "Audio"
+            }
+        }()
+        let safeQuality = clippedQuality.isEmpty ? qualityFallback : clippedQuality
 
         let cleanExt = option.fileExtension
             .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
@@ -491,20 +563,21 @@ final class OmniDownloadManager: ObservableObject {
         }
 
         let streamToken = extractStreamUniqueToken(from: option.url)
-        let timestamp = Int(Date().timeIntervalSince1970) % 100_000
-        let platformPrefix = mediaInfo.platform.shortName
-            .replacingOccurrences(of: #"[^A-Za-z0-9]+"#, with: "", options: .regularExpression)
-            .lowercased()
-
-        return "\(platformPrefix)_\(safeTitle)_\(safeQuality)_\(streamToken)_\(timestamp).\(finalExt)"
+        return "\(platformPrefix)_\(safeTitle)_\(safeQuality)_\(streamToken).\(finalExt)"
     }
 
     private func buildConfiguredRequest(
         urlString: String,
         platform: SocialPlatform,
-        customHeaders: [String: String]
+        customHeaders: [String: String],
+        mediaType: MediaType = .video
     ) throws -> URLRequest {
-        guard let url = URL(string: urlString) else {
+        let sanitizedUrlString = urlString
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedUrl = URL(string: sanitizedUrlString)
+            ?? sanitizedUrlString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed).flatMap { URL(string: $0) }
+        guard let url = resolvedUrl else {
             throw NSError(
                 domain: "OmniDownloadManager",
                 code: -3,
@@ -515,7 +588,11 @@ final class OmniDownloadManager: ObservableObject {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 90)
         request.httpMethod = "GET"
         request.setValue(Self.defaultUserAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue("*/*", forHTTPHeaderField: "Accept")
+        if mediaType == .image {
+            request.setValue("image/jpeg,image/png,image/*;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        } else {
+            request.setValue("*/*", forHTTPHeaderField: "Accept")
+        }
         request.setValue("en-US,en;q=0.9,vi;q=0.8", forHTTPHeaderField: "Accept-Language")
 
         let defaultReferer = defaultReferer(for: platform)
@@ -523,12 +600,15 @@ final class OmniDownloadManager: ObservableObject {
             request.setValue(defaultReferer, forHTTPHeaderField: "Referer")
         }
 
-        let storedCookie = AuthCookieStore.shared.getEffectiveCookie(for: platform, targetUrl: urlString)
+        let storedCookie = AuthCookieStore.shared.getEffectiveCookie(for: platform, targetUrl: sanitizedUrlString)
         if !storedCookie.isEmpty {
             request.setValue(storedCookie, forHTTPHeaderField: "Cookie")
         }
 
         for (headerKey, headerVal) in customHeaders where !headerVal.isEmpty {
+            if mediaType == .image && headerKey.lowercased() == "origin" {
+                continue
+            }
             request.setValue(headerVal, forHTTPHeaderField: headerKey)
         }
 
@@ -572,10 +652,17 @@ final class OmniDownloadManager: ObservableObject {
             return false
         }
 
+        lastPhotoPermissionDenied = false
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        if status == .denied || status == .restricted {
+            lastPhotoPermissionDenied = true
+            return false
+        }
         guard status == .authorized || status == .limited else {
             return false
         }
+
+        let loadedUiImage: UIImage? = mediaType == .image ? UIImage(contentsOfFile: fileURL.path) : nil
 
         do {
             try await PHPhotoLibrary.shared().performChanges {
@@ -583,7 +670,11 @@ final class OmniDownloadManager: ObservableObject {
                 case .video:
                     PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
                 case .image:
-                    PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: fileURL)
+                    if let img = loadedUiImage {
+                        PHAssetChangeRequest.creationRequestForAsset(from: img)
+                    } else {
+                        PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: fileURL)
+                    }
                 case .audio:
                     break
                 }

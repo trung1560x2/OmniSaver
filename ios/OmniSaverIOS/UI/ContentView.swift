@@ -105,6 +105,7 @@ struct ContentView: View {
             ImagePreviewSheet(
                 url: target.url,
                 title: target.title,
+                headers: target.option?.customHeaders ?? [:],
                 onDownload: {
                     guard let opt = target.option, let mInfo = target.mediaInfo else { return nil }
                     return {
@@ -571,15 +572,12 @@ struct ContentView: View {
                     // Thumbnail preview
                     ZStack(alignment: .bottomTrailing) {
                         if let thumbUrl = URL(string: info.thumbnailUrl), !info.thumbnailUrl.isEmpty {
-                            AsyncImage(url: thumbUrl) { phase in
-                                switch phase {
-                                case .success(let image):
-                                    image
-                                        .resizable()
-                                        .scaledToFill()
-                                default:
-                                    thumbnailPlaceholder(platform: info.platform)
-                                }
+                            AuthenticatedRemoteImage(
+                                url: thumbUrl,
+                                headers: info.bestOption?.customHeaders ?? [:],
+                                contentMode: .fill
+                            ) {
+                                thumbnailPlaceholder(platform: info.platform)
                             }
                             .frame(width: 96, height: 96)
                             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -724,19 +722,16 @@ struct ContentView: View {
                                     .foregroundColor(isChecked ? .cyan : .white.opacity(0.45))
 
                                     if option.mediaType == .image, let imgThumbUrl = URL(string: option.url) {
-                                        AsyncImage(url: imgThumbUrl) { phase in
-                                            switch phase {
-                                            case .success(let img):
-                                                img
-                                                    .resizable()
-                                                    .scaledToFill()
-                                            default:
-                                                ZStack {
-                                                    Color.white.opacity(0.08)
-                                                    Image(systemName: "photo.fill")
-                                                        .font(.system(size: 13))
-                                                        .foregroundColor(.cyan.opacity(0.85))
-                                                }
+                                        AuthenticatedRemoteImage(
+                                            url: imgThumbUrl,
+                                            headers: option.customHeaders,
+                                            contentMode: .fill
+                                        ) {
+                                            ZStack {
+                                                Color.white.opacity(0.08)
+                                                Image(systemName: "photo.fill")
+                                                    .font(.system(size: 13))
+                                                    .foregroundColor(.cyan.opacity(0.85))
                                             }
                                         }
                                         .frame(width: 34, height: 34)
@@ -1082,9 +1077,13 @@ struct ContentView: View {
             do {
                 let item = try await downloadManager.startDownload(mediaInfo: info, option: option)
                 await MainActor.run {
-                    self.statusBanner = item.savedToPhotos
-                        ? "Đã tải xong \(item.qualityLabel) & lưu vào Thư viện Ảnh!"
-                        : "Đã tải xong \(item.fileName)! Nhấn 'Chia sẻ / Lưu Tệp' để lưu."
+                    if item.savedToPhotos {
+                        self.statusBanner = "Đã tải xong \(item.qualityLabel) & lưu vào Thư viện Ảnh!"
+                    } else if downloadManager.lastPhotoPermissionDenied {
+                        self.statusBanner = "Đã tải về Tệp, nhưng chưa có quyền Lưu vào Ảnh. Hãy bật Cài đặt > OmniSaver > Ảnh!"
+                    } else {
+                        self.statusBanner = "Đã tải xong \(item.fileName)! Nhấn 'Chia sẻ / Lưu Tệp' để lưu."
+                    }
                 }
             } catch {
                 await MainActor.run {

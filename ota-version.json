@@ -1,11 +1,11 @@
 {
-    "versionCode":  12,
-    "versionName":  "2.7.0-FullHD",
-    "apkUrl":  "https://github.com/trung1560x2/OmniSaver/releases/download/v2.7.0-FullHD/OmniSaver_iOS27_LiquidGlass_v2.7_FullHD.apk",
-    "ipaUrl":  "https://github.com/trung1560x2/OmniSaver/releases/download/v2.7.0-FullHD/OmniSaver_iOS27_LiquidGlass_v2.7_FullHD.ipa",
-    "changelog":  "• Trọn gói Tải Ảnh Toàn Diện (v2.7.0-FullHD): Bóc tách đầy đủ Album nhiều ảnh \u0026 Carousel trộn Ảnh + Video trên Instagram (/p/...), Facebook, Threads, TikTok, X\n• Hiện ảnh thu nhỏ thật ngay trên từng dòng Ảnh (Story Ảnh / Slide Ảnh / Album) kèm nút 🔍 bấm xem phóng to ảnh nét trước khi tải\n• Tự động lưu ảnh tải về vào thẳng Album \u0027OmniSaver\u0027 trong Bộ sưu tập / Thư viện Ảnh điện thoại trên cả Android và iOS",
-    "publishedAt":  "2026-11-19",
-    "fileSizeBytes":  5387894,
-    "sha256":  "f7fc8836f4ef1fe6404c0d22c527c5f2bc804417458a03a3f08361518bcf31d5",
+    "versionCode":  13,
+    "versionName":  "2.7.1-FullHD",
+    "apkUrl":  "https://github.com/trung1560x2/OmniSaver/releases/download/v2.7.1-FullHD/OmniSaver_iOS27_LiquidGlass_v2.7.1_FullHD.apk",
+    "ipaUrl":  "https://github.com/trung1560x2/OmniSaver/releases/download/v2.7.1-FullHD/OmniSaver_iOS27_LiquidGlass_v2.7.1_FullHD.ipa",
+    "changelog":  "• Sửa triệt để lỗi tải \u0026 lưu Ảnh trên iOS (.ipa): tự động chuyển định dạng WebP/HEIC về JPEG chuẩn trước khi lưu vào Thư viện Ảnh (Photos), kiểm tra trang lỗi HTML, bỏ Origin CDN khi tải ảnh và thông báo rõ nếu thiếu quyền Ảnh\n• Sửa lỗi bỏ sót Story Ảnh Instagram / Slide Ảnh TikTok trên cả iOS và Android (hasPrimaryPhoto)\n• Bổ sung tải ảnh thu nhỏ \u0026 phóng to xem thử kèm Cookie trên iOS (AuthenticatedRemoteImage) giúp xem mượt cả ảnh riêng tư\n• Đồng bộ 100% quy chuẩn đặt tên file tiếng Việt không dấu giữa iOS và Android (dạng Instagram_Story_cua_ka_yungg_HD_720p_48291.mp4 / .jpg, bỏ hẳn chữ cụt \nh_g_c, c_a và bỏ đuôi timestamp thừa trên iOS)",
+    "publishedAt":  "2026-12-12",
+    "fileSizeBytes":  5389254,
+    "sha256":  "b985b831f6d298c11d93b03351304744792bc8a5ffe80f296956b17a710af9f7",
     "forceUpdate":  false
 }

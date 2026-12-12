@@ -100,8 +100,14 @@ class MultiPlatformExtractor(private val context: Context) {
         }
         val directInfo = directAttempt.getOrNull()
 
+        val hasPrimaryPhoto = directInfo != null && directInfo.options.any { opt ->
+            opt.mediaType == MediaType.IMAGE &&
+                !opt.qualityLabel.contains("Ảnh bìa", ignoreCase = true) &&
+                !opt.qualityLabel.contains("Cover", ignoreCase = true)
+        }
         val hasPrimaryMedia = directInfo != null && (
             directInfo.options.any { it.mediaType == MediaType.VIDEO || it.mediaType == MediaType.AUDIO } ||
+                hasPrimaryPhoto ||
                 (!looksLikeVideoPost(cleanUrl, directInfo.platform) && directInfo.options.isNotEmpty())
             )
 

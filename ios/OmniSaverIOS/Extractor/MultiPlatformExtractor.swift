@@ -65,7 +65,13 @@ final class MultiPlatformExtractor {
         }
 
         if let info = directInfo {
+            let hasPrimaryPhoto = info.options.contains(where: { opt in
+                opt.mediaType == .image &&
+                    !opt.qualityLabel.lowercased().contains("ảnh bìa") &&
+                    !opt.qualityLabel.lowercased().contains("cover")
+            })
             let hasPrimaryMedia = info.options.contains(where: { $0.mediaType == .video || $0.mediaType == .audio }) ||
+                hasPrimaryPhoto ||
                 (!looksLikeVideoPost(url: cleanUrl, platform: info.platform) && !info.options.isEmpty)
             if hasPrimaryMedia {
                 return withDeduplicatedOptions(info)

@@ -51,27 +51,66 @@ class OmniDownloadManager(private val context: Context) {
             .build()
     }
 
-    fun buildFileName(mediaInfo: ExtractedMediaInfo, option: MediaOption): String {
-        val sanitizedTitle = mediaInfo.title
-            .replace(Regex("[^A-Za-z0-9_]+"), "_")
-            .trim('_')
-            .take(30)
-            .trimEnd('_')
-            .ifBlank { System.currentTimeMillis().toString() }
+    private fun foldVietnameseToAscii(input: String): String {
+        val replacedD = input.replace('đ', 'd').replace('Đ', 'D')
+        val normalized = java.text.Normalizer.normalize(replacedD, java.text.Normalizer.Form.NFD)
+        return Regex("\\p{InCombiningDiacriticalMarks}+").replace(normalized, "")
+    }
 
-        val sanitizedQuality = option.qualityLabel
-            .replace(Regex("[^A-Za-z0-9_]+"), "_")
+    private fun extractStreamUniqueToken(urlString: String): String {
+        val efgMatch = Regex("""[?&]efg=([^&"'\s]+)""").find(urlString)?.groupValues?.getOrNull(1)
+        if (!efgMatch.isNullOrBlank()) {
+            val urlDecoded = runCatching { java.net.URLDecoder.decode(efgMatch, "UTF-8") }.getOrDefault(efgMatch)
+            val jsonStr = runCatching {
+                val cleanB64 = urlDecoded.trimEnd('=')
+                val padded = cleanB64 + "=".repeat((4 - cleanB64.length % 4) % 4)
+                val bytes = try {
+                    android.util.Base64.decode(padded, android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP)
+                } catch (_: Exception) {
+                    android.util.Base64.decode(padded, android.util.Base64.DEFAULT)
+                }
+                String(bytes, Charsets.UTF_8)
+            }.getOrNull()
+            if (!jsonStr.isNullOrBlank()) {
+                val vid = runCatching { org.json.JSONObject(jsonStr).optString("video_id", "").trim() }.getOrNull()
+                if (!vid.isNullOrBlank() && vid != "0") {
+                    return vid.takeLast(5).padStart(5, '0')
+                }
+            }
+        }
+        val basePath = urlString.substringBefore('?').ifBlank { urlString }
+        var hash = 5381UL
+        for (byte in basePath.toByteArray(Charsets.UTF_8)) {
+            hash = (hash shl 5) + hash + (byte.toUByte().toULong())
+        }
+        return (hash % 100_000UL).toString().padStart(5, '0')
+    }
+
+    fun buildFileName(mediaInfo: ExtractedMediaInfo, option: MediaOption): String {
+        val sanitizedTitle = foldVietnameseToAscii(mediaInfo.title)
+            .replace(Regex("[^A-Za-z0-9]+"), "_")
+            .trim('_')
+            .take(32)
+            .trimEnd('_')
+            .ifBlank { "Media" }
+
+        val cleanedLabel = option.qualityLabel
+            .replace(Regex("""\s*\((?:MP4|JPG|JPEG|PNG|M4A|MP3|Cover)\)\s*$""", RegexOption.IGNORE_CASE), "")
+        val fallbackQuality = when (option.mediaType) {
+            MediaType.VIDEO -> "Video"
+            MediaType.IMAGE -> "Anh"
+            MediaType.AUDIO -> "Audio"
+        }
+        val sanitizedQuality = foldVietnameseToAscii(cleanedLabel)
+            .replace(Regex("[^A-Za-z0-9]+"), "_")
             .trim('_')
             .take(26)
             .trimEnd('_')
-            .ifBlank { option.mediaType.name.lowercase() }
+            .ifBlank { fallbackQuality }
 
-        val baseAssetPath = option.url.substringBefore('?').ifBlank { option.url }
-        val streamHash = ((baseAssetPath.hashCode().toLong() and 0x7FFFFFFFL) % 1_000_000L)
-            .toString()
-            .padStart(6, '0')
+        val streamToken = extractStreamUniqueToken(option.url)
 
-        val extension = option.extension.trimStart('.').ifBlank {
+        val extension = option.extension.trim().trimStart('.').lowercase(java.util.Locale.ROOT).ifBlank {
             when (option.mediaType) {
                 MediaType.VIDEO -> "mp4"
                 MediaType.AUDIO -> "mp3"
@@ -79,7 +118,7 @@ class OmniDownloadManager(private val context: Context) {
             }
         }
 
-        return "${mediaInfo.platform.folderName}_${sanitizedTitle}_${sanitizedQuality}_${streamHash}.$extension"
+        return "${mediaInfo.platform.folderName}_${sanitizedTitle}_${sanitizedQuality}_${streamToken}.$extension"
     }
 
     fun getTargetFile(mediaInfo: ExtractedMediaInfo, fileName: String): File {
@@ -102,16 +141,24 @@ class OmniDownloadManager(private val context: Context) {
         }
 
         val request = DownloadManager.Request(Uri.parse(option.url)).apply {
-            addRequestHeader("Accept", "*/*")
+            addRequestHeader(
+                "Accept",
+                if (option.mediaType == MediaType.IMAGE) "image/jpeg,image/png,image/*;q=0.9,*/*;q=0.8" else "*/*"
+            )
             addRequestHeader("Accept-Language", "en-US,en;q=0.9,vi;q=0.8")
-            addRequestHeader("Origin", mediaInfo.platform.origin)
+            if (option.mediaType != MediaType.IMAGE) {
+                addRequestHeader("Origin", mediaInfo.platform.origin)
+            }
             addRequestHeader("Referer", mediaInfo.platform.referer)
-            addRequestHeader("Sec-Fetch-Dest", "empty")
-            addRequestHeader("Sec-Fetch-Mode", "cors")
+            addRequestHeader("Sec-Fetch-Dest", if (option.mediaType == MediaType.IMAGE) "image" else "empty")
+            addRequestHeader("Sec-Fetch-Mode", if (option.mediaType == MediaType.IMAGE) "no-cors" else "cors")
             addRequestHeader("Sec-Fetch-Site", "cross-site")
             addRequestHeader("User-Agent", DEFAULT_USER_AGENT)
 
             option.customHeaders.forEach { (key, value) ->
+                if (option.mediaType == MediaType.IMAGE && key.equals("Origin", ignoreCase = true)) {
+                    return@forEach
+                }
                 addRequestHeader(key, value)
             }
 

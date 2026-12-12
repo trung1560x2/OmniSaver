@@ -424,6 +424,147 @@ struct LiquidGlassBadge: View {
     }
 }
 
+// MARK: - Authenticated Remote Image Loader & Cache
+
+private final class AuthenticatedImageMemoryCache {
+    static let shared = AuthenticatedImageMemoryCache()
+    let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 120
+        return c
+    }()
+    private init() {}
+}
+
+struct AuthenticatedRemoteImage<Placeholder: View>: View {
+    let url: URL
+    var headers: [String: String] = [:]
+    var contentMode: ContentMode = .fill
+    var showErrorOverlay: Bool = false
+    var onImageLoaded: ((UIImage) -> Void)? = nil
+    @ViewBuilder let placeholder: () -> Placeholder
+
+    @State private var uiImage: UIImage? = nil
+    @State private var didFail: Bool = false
+
+    private static let defaultUserAgent =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    var body: some View {
+        Group {
+            if let uiImage = uiImage {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .aspectRatio(contentMode: contentMode)
+            } else if didFail && showErrorOverlay {
+                VStack(spacing: 10) {
+                    Image(systemName: "photo.badge.exclamationmark.fill")
+                        .font(.system(size: 36, weight: .bold))
+                        .foregroundColor(.pink.opacity(0.85))
+                    Text("Không thể tải bản xem trước ảnh.")
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundColor(.white.opacity(0.75))
+                }
+            } else {
+                placeholder()
+            }
+        }
+        .task(id: url) {
+            await loadImage()
+        }
+    }
+
+    private func loadImage() async {
+        let cacheKey = url.absoluteString as NSString
+        if let cached = AuthenticatedImageMemoryCache.shared.cache.object(forKey: cacheKey) {
+            await MainActor.run {
+                self.uiImage = cached
+                self.didFail = false
+                self.onImageLoaded?(cached)
+            }
+            return
+        }
+
+        let rawString = url.absoluteString
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedUrl = URL(string: rawString)
+            ?? rawString.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed).flatMap { URL(string: $0) }
+            ?? url
+
+        var request = URLRequest(url: resolvedUrl, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 30)
+        request.httpMethod = "GET"
+        request.setValue(Self.defaultUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("image/jpeg,image/png,image/*;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        request.setValue("en-US,en;q=0.9,vi;q=0.8", forHTTPHeaderField: "Accept-Language")
+
+        let (platform, referer) = Self.inferPlatformAndReferer(for: rawString)
+        if !referer.isEmpty {
+            request.setValue(referer, forHTTPHeaderField: "Referer")
+        }
+
+        let storedCookie = AuthCookieStore.shared.getEffectiveCookie(for: platform, targetUrl: rawString)
+        if !storedCookie.isEmpty {
+            request.setValue(storedCookie, forHTTPHeaderField: "Cookie")
+        }
+
+        for (headerKey, headerVal) in headers where !headerVal.isEmpty {
+            if headerKey.lowercased() == "origin" {
+                continue
+            }
+            request.setValue(headerVal, forHTTPHeaderField: headerKey)
+        }
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200..<400).contains(http.statusCode) {
+                await MainActor.run { self.didFail = true }
+                return
+            }
+            guard let decoded = UIImage(data: data) else {
+                await MainActor.run { self.didFail = true }
+                return
+            }
+            AuthenticatedImageMemoryCache.shared.cache.setObject(decoded, forKey: cacheKey)
+            await MainActor.run {
+                self.uiImage = decoded
+                self.didFail = false
+                self.onImageLoaded?(decoded)
+            }
+        } catch {
+            if !Task.isCancelled {
+                await MainActor.run { self.didFail = true }
+            }
+        }
+    }
+
+    private static func inferPlatformAndReferer(for urlString: String) -> (SocialPlatform, String) {
+        let lower = urlString.lowercased()
+        let detected = UrlDetector.detectPlatform(urlString)
+        switch detected {
+        case .facebook: return (.facebook, "https://www.facebook.com/")
+        case .instagram: return (.instagram, "https://www.instagram.com/")
+        case .tiktok: return (.tiktok, "https://www.tiktok.com/")
+        case .xTwitter: return (.xTwitter, "https://x.com/")
+        case .threads: return (.threads, "https://www.threads.net/")
+        case .unknown:
+            if lower.contains("fbcdn.net") || lower.contains("fbsbx.com") {
+                return (.facebook, "https://www.facebook.com/")
+            }
+            if lower.contains("cdninstagram.com") {
+                return (.instagram, "https://www.instagram.com/")
+            }
+            if lower.contains("tiktokcdn") || lower.contains("ibytedtos") || lower.contains("muscdn") {
+                return (.tiktok, "https://www.tiktok.com/")
+            }
+            if lower.contains("twimg.com") {
+                return (.xTwitter, "https://x.com/")
+            }
+            return (.unknown, "")
+        }
+    }
+}
+
 // MARK: - Share Sheet (UIActivityViewController)
 
 struct ShareSheet: UIViewControllerRepresentable {
@@ -441,10 +582,12 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ImagePreviewSheet: View {
     let url: URL
     var title: String = "Xem Ảnh Full HD"
+    var headers: [String: String] = [:]
     var onDownload: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @State private var showShareSheet = false
+    @State private var loadedImage: UIImage? = nil
     @State private var zoomScale: CGFloat = 1.0
     @State private var lastZoomScale: CGFloat = 1.0
 
@@ -500,34 +643,26 @@ struct ImagePreviewSheet: View {
                                 .scaleEffect(zoomScale)
                                 .frame(maxWidth: geo.size.width, maxHeight: geo.size.height)
                         } else {
-                            AsyncImage(url: url) { phase in
-                                switch phase {
-                                case .success(let image):
-                                    image
-                                        .resizable()
-                                        .scaledToFit()
-                                        .scaleEffect(zoomScale)
-                                        .frame(maxWidth: geo.size.width, maxHeight: geo.size.height)
-                                case .failure:
-                                    VStack(spacing: 10) {
-                                        Image(systemName: "photo.badge.exclamationmark.fill")
-                                            .font(.system(size: 36, weight: .bold))
-                                            .foregroundColor(.pink.opacity(0.85))
-                                        Text("Không thể tải bản xem trước ảnh.")
-                                            .font(.system(size: 13, weight: .semibold, design: .rounded))
-                                            .foregroundColor(.white.opacity(0.75))
-                                    }
-                                default:
-                                    VStack(spacing: 12) {
-                                        ProgressView()
-                                            .progressViewStyle(CircularProgressViewStyle(tint: .cyan))
-                                            .scaleEffect(1.2)
-                                        Text("Đang tải ảnh gốc HD...")
-                                            .font(.system(size: 13, weight: .medium, design: .rounded))
-                                            .foregroundColor(.white.opacity(0.75))
-                                    }
+                            AuthenticatedRemoteImage(
+                                url: url,
+                                headers: headers,
+                                contentMode: .fit,
+                                showErrorOverlay: true,
+                                onImageLoaded: { img in
+                                    self.loadedImage = img
+                                }
+                            ) {
+                                VStack(spacing: 12) {
+                                    ProgressView()
+                                        .progressViewStyle(CircularProgressViewStyle(tint: .cyan))
+                                        .scaleEffect(1.2)
+                                    Text("Đang tải ảnh gốc HD...")
+                                        .font(.system(size: 13, weight: .medium, design: .rounded))
+                                        .foregroundColor(.white.opacity(0.75))
                                 }
                             }
+                            .scaleEffect(zoomScale)
+                            .frame(maxWidth: geo.size.width, maxHeight: geo.size.height)
                         }
                     }
                     .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -580,7 +715,11 @@ struct ImagePreviewSheet: View {
             }
         }
         .sheet(isPresented: $showShareSheet) {
-            ShareSheet(items: [url])
+            let localOrLoadedImage: UIImage? = url.isFileURL
+                ? UIImage(contentsOfFile: url.path)
+                : loadedImage
+            let shareItems: [Any] = localOrLoadedImage.map { [$0] } ?? [url]
+            ShareSheet(items: shareItems)
         }
     }
 }
