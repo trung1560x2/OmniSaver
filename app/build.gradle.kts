@@ -11,8 +11,8 @@ android {
         applicationId = "com.omnisaver.videodownloader"
         minSdk = 24
         targetSdk = 35
-        versionCode = 13
-        versionName = "2.7.1-FullHD"
+        versionCode = 14
+        versionName = "2.7.2-FullHD"
     }
 
     buildTypes {

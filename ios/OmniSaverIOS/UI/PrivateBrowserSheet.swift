@@ -13,6 +13,7 @@ final class PrivateBrowserViewModel: NSObject, ObservableObject {
     @Published var canGoBack: Bool = false
     @Published var canGoForward: Bool = false
     @Published var sniffedUrls: [String] = []
+    @Published var sniffedImageUrls: [String] = []
     @Published var isCapturing: Bool = false
     @Published var statusBanner: String? = nil
     @Published var cookieSynced: Bool = false
@@ -39,6 +40,7 @@ final class PrivateBrowserViewModel: NSObject, ObservableObject {
         selectedPlatform = platform
         cookieSynced = AuthCookieStore.shared.hasCookie(for: platform)
         sniffedUrls.removeAll()
+        sniffedImageUrls.removeAll()
         loadUrlString(platform.loginUrl)
     }
 
@@ -58,6 +60,7 @@ final class PrivateBrowserViewModel: NSObject, ObservableObject {
 
         guard let url = URL(string: target) else { return }
         sniffedUrls.removeAll()
+        sniffedImageUrls.removeAll()
         addressText = target
         currentUrl = target
         let detected = UrlDetector.detectPlatform(target)
@@ -76,8 +79,38 @@ final class PrivateBrowserViewModel: NSObject, ObservableObject {
     }
 
     func reload() {
+        sniffedUrls.removeAll()
+        sniffedImageUrls.removeAll()
         syncCookiesNow()
         webView?.reload()
+    }
+
+    private func isBlockedStaticAsset(_ lowerUrl: String) -> Bool {
+        let pathPart = lowerUrl.components(separatedBy: "?").first ?? lowerUrl
+        let blockedSuffixes = [
+            ".js", ".css", ".woff", ".woff2", ".ttf", ".otf",
+            ".svg", ".ico", ".json", ".xml", ".map", ".m3u8", ".mpd"
+        ]
+        if blockedSuffixes.contains(where: { pathPart.hasSuffix($0) }) {
+            return true
+        }
+        let blockedSubstrings = [
+            "rsrc.php", "static.cdninstagram.com", "static.xx.fbcdn.net",
+            "/logging", "/ajax/", "/graphql", "emoji.php",
+            "p50x50", "s50x50", "p100x100", "s100x100",
+            "s150x150", "p150x150", "/150x150/"
+        ]
+        return blockedSubstrings.contains(where: { lowerUrl.contains($0) })
+    }
+
+    private func looksLikeImageUrl(_ lowerUrl: String) -> Bool {
+        let pathPart = lowerUrl.components(separatedBy: "?").first ?? lowerUrl
+        let blockedMediaSuffixes = [".mp4", ".m4a", ".mp3", ".mov"]
+        if blockedMediaSuffixes.contains(where: { pathPart.hasSuffix($0) }) {
+            return false
+        }
+        let imageSuffixes = [".jpg", ".jpeg", ".png", ".webp", ".heic", ".avif"]
+        return imageSuffixes.contains(where: { pathPart.hasSuffix($0) })
     }
 
     func recordSniffedUrl(_ candidate: String) {
@@ -85,20 +118,45 @@ final class PrivateBrowserViewModel: NSObject, ObservableObject {
         guard trimmed.hasPrefix("http"),
               !trimmed.hasPrefix("blob:") else { return }
         let lower = trimmed.lowercased()
-        let isLikelyMedia = lower.contains(".mp4")
+        if isBlockedStaticAsset(lower) { return }
+        if looksLikeImageUrl(lower) {
+            recordSniffedImageUrl(trimmed)
+            return
+        }
+        let pathPart = lower.components(separatedBy: "?").first ?? lower
+        let isLikelyMedia = pathPart.hasSuffix(".mp4")
+            || pathPart.hasSuffix(".m4a")
+            || pathPart.hasSuffix(".mp3")
+            || pathPart.hasSuffix(".mov")
+            || lower.contains(".mp4")
             || lower.contains(".m4a")
-            || lower.contains("video")
-            || lower.contains("fbcdn.net")
-            || lower.contains("cdninstagram.com")
-            || lower.contains("tiktokcdn")
-            || lower.contains("twimg.com")
+            || lower.contains("bytestart=")
             || lower.contains("mime_type=video")
+            || lower.contains("video.twimg.com")
+            || lower.contains("/video/tos/")
         guard isLikelyMedia else { return }
         if !sniffedUrls.contains(trimmed) {
             sniffedUrls.insert(trimmed, at: 0)
             if sniffedUrls.count > 40 {
                 sniffedUrls.removeLast()
             }
+        }
+    }
+
+    func recordSniffedImageUrl(_ candidate: String) {
+        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("http"),
+              !trimmed.hasPrefix("blob:") else { return }
+        let lower = trimmed.lowercased()
+        guard !isBlockedStaticAsset(lower) else { return }
+        let pathKey = trimmed.components(separatedBy: "?").first ?? trimmed
+        let alreadyExists = sniffedImageUrls.contains {
+            ($0.components(separatedBy: "?").first ?? $0) == pathKey
+        }
+        guard !alreadyExists else { return }
+        sniffedImageUrls.append(trimmed)
+        if sniffedImageUrls.count > 30 {
+            sniffedImageUrls.removeFirst()
         }
     }
 
@@ -130,22 +188,57 @@ final class PrivateBrowserViewModel: NSObject, ObservableObject {
         let snapshotScript = """
         (function() {
             var urls = [];
+            var imageUrls = [];
             function pushUrl(u) {
                 if (u && typeof u === 'string' && u.indexOf('http') === 0 && urls.indexOf(u) === -1) {
                     urls.push(u);
                 }
             }
+            function pushImageUrl(u) {
+                if (u && typeof u === 'string' && u.indexOf('http') === 0 && imageUrls.indexOf(u) === -1) {
+                    imageUrls.push(u);
+                }
+            }
+            function pickBestImgUrl(img) {
+                var srcset = img.getAttribute('srcset');
+                var bestUrl = '';
+                var bestWidth = -1;
+                if (srcset) {
+                    var parts = srcset.split(',');
+                    for (var k = 0; k < parts.length; k++) {
+                        var item = parts[k].trim();
+                        if (!item) continue;
+                        var tokens = item.split(/\\s+/);
+                        var candidateUrl = tokens[0];
+                        var width = 0;
+                        if (tokens.length > 1) {
+                            var m = tokens[1].match(/(\\d+)w/i);
+                            if (m) width = parseInt(m[1], 10) || 0;
+                        }
+                        if (candidateUrl && candidateUrl.indexOf('http') === 0 && width >= bestWidth) {
+                            bestWidth = width;
+                            bestUrl = candidateUrl;
+                        }
+                    }
+                }
+                return bestUrl || img.currentSrc || img.src || '';
+            }
             document.querySelectorAll('video, audio, source').forEach(function(el) {
                 pushUrl(el.currentSrc);
                 pushUrl(el.src);
+            });
+            document.querySelectorAll('img').forEach(function(img) {
+                if (!(img.naturalWidth >= 320 || img.clientWidth >= 220)) return;
+                if (img.naturalWidth > 0 && img.naturalWidth === img.naturalHeight && img.naturalWidth <= 200) return;
+                pushImageUrl(pickBestImgUrl(img));
             });
             try {
                 var resources = performance.getEntriesByType('resource') || [];
                 for (var i = 0; i < resources.length; i++) {
                     var name = resources[i].name || '';
                     if (name.indexOf('.mp4') !== -1 || name.indexOf('.m4a') !== -1 ||
-                        name.indexOf('fbcdn') !== -1 || name.indexOf('cdninstagram') !== -1 ||
-                        name.indexOf('video') !== -1) {
+                        name.indexOf('bytestart=') !== -1 || name.indexOf('mime_type=video') !== -1 ||
+                        name.indexOf('/video/tos/') !== -1) {
                         pushUrl(name);
                     }
                 }
@@ -154,7 +247,8 @@ final class PrivateBrowserViewModel: NSObject, ObservableObject {
                 html: document.documentElement ? document.documentElement.outerHTML : '',
                 title: document.title || '',
                 url: window.location.href || '',
-                urls: urls
+                urls: urls,
+                imageUrls: imageUrls
             };
         })();
         """
@@ -162,6 +256,19 @@ final class PrivateBrowserViewModel: NSObject, ObservableObject {
         var rawHtml = ""
         var domTitle = pageTitle
         var activePageUrl = currentUrl
+        var capturedImageUrls: [String] = []
+        var seenCapturedImagePaths = Set<String>()
+
+        func appendCapturedImage(_ rawUrl: String) {
+            let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("http"),
+                  !trimmed.hasPrefix("blob:"),
+                  !isBlockedStaticAsset(trimmed.lowercased()) else { return }
+            let pathKey = trimmed.components(separatedBy: "?").first ?? trimmed
+            if seenCapturedImagePaths.insert(pathKey).inserted {
+                capturedImageUrls.append(trimmed)
+            }
+        }
 
         if let dict = try? await webView.evaluateJavaScript(snapshotScript) as? [String: Any] {
             if let h = dict["html"] as? String {
@@ -178,6 +285,16 @@ final class PrivateBrowserViewModel: NSObject, ObservableObject {
                     recordSniffedUrl(u)
                 }
             }
+            if let jsImageUrls = dict["imageUrls"] as? [String] {
+                for u in jsImageUrls {
+                    recordSniffedImageUrl(u)
+                    appendCapturedImage(u)
+                }
+            }
+        }
+
+        for u in sniffedImageUrls {
+            appendCapturedImage(u)
         }
 
         // 3. Parse HTML + sniffed URLs first
@@ -185,7 +302,8 @@ final class PrivateBrowserViewModel: NSObject, ObservableObject {
             rawHtml: rawHtml,
             pageUrl: activePageUrl,
             pageTitle: domTitle,
-            sniffedUrls: sniffedUrls
+            sniffedUrls: sniffedUrls,
+            sniffedImageUrls: capturedImageUrls
         ) {
             statusBanner = "Đã bắt được \(parsed.options.count) luồng tải Full HD!"
             return parsed
@@ -197,7 +315,7 @@ final class PrivateBrowserViewModel: NSObject, ObservableObject {
             statusBanner = "Đã phân tích thành công \(extracted.options.count) luồng tải!"
             return extracted
         } catch {
-            statusBanner = "Chưa tìm thấy video trên trang này. Hãy nhấn Play video rồi bấm Bắt Video lại."
+            statusBanner = "Chưa tìm thấy video/ảnh trên trang này. Hãy kéo xem ảnh hoặc bấm Play video rồi thử lại."
             return nil
         }
     }
@@ -384,16 +502,27 @@ struct PrivateBrowserSheet: View {
 
                     // Floating Liquid Glass Capture Bar
                     VStack(spacing: 6) {
-                        if !viewModel.sniffedUrls.isEmpty {
+                        let vCount = viewModel.sniffedUrls.count
+                        let imgCount = viewModel.sniffedImageUrls.count
+                        if vCount > 0 || imgCount > 0 {
+                            let badgeText: String = {
+                                if vCount > 0 && imgCount > 0 {
+                                    return "Đã phát hiện \(vCount) video • \(imgCount) ảnh HD"
+                                } else if imgCount > 0 {
+                                    return "Đã phát hiện \(imgCount) ảnh HD trên trang"
+                                } else {
+                                    return "Đã phát hiện \(vCount) luồng video trên trang"
+                                }
+                            }()
                             LiquidGlassBadge(
-                                text: "Đã phát hiện \(viewModel.sniffedUrls.count) luồng media trên trang",
+                                text: badgeText,
                                 systemImage: "dot.radiowaves.left.and.right",
                                 color: .green
                             )
                         }
 
                         LiquidGlassPrimaryButton(
-                            title: "Bắt Video Full HD ở trang này",
+                            title: "Bắt Video & Ảnh Full HD ở trang này",
                             systemImage: "arrow.down.doc.fill",
                             isLoading: viewModel.isCapturing
                         ) {
@@ -442,6 +571,31 @@ private struct SniffingWebViewRepresentable: UIViewRepresentable {
                 } catch (e) {}
             }
 
+            function pickBestImgUrl(img) {
+                var srcset = img.getAttribute('srcset');
+                var bestUrl = '';
+                var bestWidth = -1;
+                if (srcset) {
+                    var parts = srcset.split(',');
+                    for (var k = 0; k < parts.length; k++) {
+                        var item = parts[k].trim();
+                        if (!item) continue;
+                        var tokens = item.split(/\\s+/);
+                        var candidateUrl = tokens[0];
+                        var width = 0;
+                        if (tokens.length > 1) {
+                            var m = tokens[1].match(/(\\d+)w/i);
+                            if (m) width = parseInt(m[1], 10) || 0;
+                        }
+                        if (candidateUrl && candidateUrl.indexOf('http') === 0 && width >= bestWidth) {
+                            bestWidth = width;
+                            bestUrl = candidateUrl;
+                        }
+                    }
+                }
+                return bestUrl || img.currentSrc || img.src || '';
+            }
+
             function scanMediaElements() {
                 try {
                     var els = document.querySelectorAll('video, audio, source');
@@ -449,11 +603,20 @@ private struct SniffingWebViewRepresentable: UIViewRepresentable {
                         if (els[i].currentSrc) notifyUrl(els[i].currentSrc);
                         if (els[i].src) notifyUrl(els[i].src);
                     }
+                    var imgs = document.querySelectorAll('img');
+                    for (var m = 0; m < imgs.length; m++) {
+                        var img = imgs[m];
+                        if (img.naturalWidth < 320) continue;
+                        if (img.naturalWidth > 0 && img.naturalWidth === img.naturalHeight && img.naturalWidth <= 200) continue;
+                        var bestImgUrl = pickBestImgUrl(img);
+                        if (bestImgUrl) notifyUrl(bestImgUrl);
+                    }
                     var entries = performance.getEntriesByType('resource') || [];
                     for (var j = 0; j < entries.length; j++) {
                         var name = entries[j].name || '';
                         if (name.indexOf('.mp4') !== -1 || name.indexOf('.m4a') !== -1 ||
-                            name.indexOf('fbcdn.net') !== -1 || name.indexOf('cdninstagram.com') !== -1) {
+                            name.indexOf('bytestart=') !== -1 || name.indexOf('mime_type=video') !== -1 ||
+                            name.indexOf('/video/tos/') !== -1) {
                             notifyUrl(name);
                         }
                     }

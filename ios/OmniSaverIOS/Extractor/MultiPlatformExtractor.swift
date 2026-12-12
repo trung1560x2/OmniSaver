@@ -117,7 +117,8 @@ final class MultiPlatformExtractor {
         rawHtml: String,
         pageUrl: String,
         pageTitle: String? = nil,
-        sniffedUrls: [String] = []
+        sniffedUrls: [String] = [],
+        sniffedImageUrls: [String] = []
     ) async -> ExtractedMediaInfo? {
         let effectivePageUrl = pageUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "https://www.facebook.com/"
@@ -233,10 +234,47 @@ final class MultiPlatformExtractor {
             }
         }
 
+        func isStaticJunkUrl(_ lower: String) -> Bool {
+            let pathPart = lower.components(separatedBy: "?").first ?? lower
+            let blockedSuffixes = [
+                ".js", ".css", ".woff", ".woff2", ".ttf", ".otf",
+                ".svg", ".ico", ".json", ".xml", ".map"
+            ]
+            if blockedSuffixes.contains(where: { pathPart.hasSuffix($0) }) {
+                return true
+            }
+            let blockedSubstrings = [
+                "rsrc.php", "static.cdninstagram.com", "static.xx.fbcdn.net",
+                "/logging", "/ajax/", "/graphql",
+                "p50x50", "s50x50", "p100x100", "s100x100",
+                "s150x150", "p150x150", "/150x150/", "emoji"
+            ]
+            return blockedSubstrings.contains(where: { lower.contains($0) })
+        }
+
+        func isImageAssetUrl(_ lower: String) -> Bool {
+            let pathPart = lower.components(separatedBy: "?").first ?? lower
+            let imageSuffixes = [".jpg", ".jpeg", ".png", ".webp", ".heic", ".avif"]
+            return imageSuffixes.contains(where: { pathPart.hasSuffix($0) })
+        }
+
         // 1. Inspect WebView sniffed URLs first so we extract any embedded `video_id` from their `efg=` param
+        var discoveredImageUrls: [String] = []
         for (idx, sniffed) in sniffedUrls.enumerated() {
             let lower = sniffed.lowercased()
-            let isAudio = lower.contains(".m4a") || lower.contains(".mp3") || lower.contains("mime=audio")
+            if isStaticJunkUrl(lower) {
+                continue
+            }
+            if isImageAssetUrl(lower) {
+                discoveredImageUrls.append(sniffed)
+                continue
+            }
+            let pathPart = lower.components(separatedBy: "?").first ?? lower
+            let isAudio = pathPart.hasSuffix(".m4a")
+                || pathPart.hasSuffix(".mp3")
+                || lower.contains(".m4a")
+                || lower.contains(".mp3")
+                || lower.contains("mime=audio")
             if isAudio {
                 addCandidate(
                     rawCandidateUrl: sniffed,
@@ -247,6 +285,15 @@ final class MultiPlatformExtractor {
                     allowDiscoverVideoId: idx == 0 || !isFbStoryUrl
                 )
             } else {
+                let isTrueVideo = pathPart.hasSuffix(".mp4")
+                    || pathPart.hasSuffix(".mov")
+                    || lower.contains(".mp4")
+                    || lower.contains("bytestart=")
+                    || lower.contains("mime_type=video")
+                    || lower.contains("video.twimg.com")
+                    || lower.contains("/video/tos/")
+                    || inspectFacebookStreamUrl(sniffed).videoId != nil
+                guard isTrueVideo else { continue }
                 addCandidate(
                     rawCandidateUrl: sniffed,
                     defaultLabel: "Video Bắt Trực Tiếp #\(idx + 1) (MP4)",
@@ -256,6 +303,28 @@ final class MultiPlatformExtractor {
                     allowDiscoverVideoId: idx == 0 || !isFbStoryUrl
                 )
             }
+        }
+
+        var combinedImageUrls: [String] = []
+        var seenImagePathKeys = Set<String>()
+        for rawImg in (sniffedImageUrls + discoveredImageUrls) {
+            let cleaned = sanitizeCandidateUrl(rawImg)
+            let lower = cleaned.lowercased()
+            guard lower.hasPrefix("http"), !isStaticJunkUrl(lower) else { continue }
+            let pathKey = cleaned.components(separatedBy: "?").first ?? cleaned
+            if seenImagePathKeys.insert(pathKey).inserted {
+                combinedImageUrls.append(cleaned)
+            }
+        }
+        let totalImages = combinedImageUrls.count
+        for (idx, imgUrl) in combinedImageUrls.enumerated() {
+            addCandidate(
+                rawCandidateUrl: imgUrl,
+                defaultLabel: totalImages > 1 ? "Ảnh gốc HD #\(idx + 1) (JPG)" : "Ảnh gốc HD (JPG)",
+                defaultScore: 850 - idx,
+                mediaType: .image,
+                fileExtension: "jpg"
+            )
         }
 
         // 2. Parse Facebook / Meta progressive_urls, DASH 1080p `<Representation><BaseURL>`, and HD/SD fields
@@ -389,7 +458,40 @@ final class MultiPlatformExtractor {
             }
         }
 
-        // 6. Extract Thumbnail & Cover Image
+        // 6. Fallback HTML <img> scan (when no video and no sniffed images) + Thumbnail & Cover Image
+        var htmlFallbackImages: [String] = []
+        if !candidates.contains(where: { $0.mediaType == .video }) && combinedImageUrls.isEmpty {
+            var seenFallbackPaths = Set<String>()
+            for match in regexMatches(
+                pattern: #"<img[^>]+src\s*=\s*["']([^"']+)["']"#,
+                in: rawHtml,
+                options: [.caseInsensitive]
+            ) {
+                guard let rawImg = match.group(1) else { continue }
+                let cleanedImg = sanitizeCandidateUrl(rawImg)
+                let lowerImg = cleanedImg.lowercased()
+                guard lowerImg.hasPrefix("http"),
+                      !isStaticJunkUrl(lowerImg),
+                      (lowerImg.contains("scontent") || lowerImg.contains("fbcdn") || lowerImg.contains("cdninstagram") || lowerImg.contains("pbs.twimg.com")) else {
+                    continue
+                }
+                let pathKey = cleanedImg.components(separatedBy: "?").first ?? cleanedImg
+                if seenFallbackPaths.insert(pathKey).inserted {
+                    htmlFallbackImages.append(cleanedImg)
+                }
+            }
+            let totalFallback = htmlFallbackImages.count
+            for (idx, imgUrl) in htmlFallbackImages.enumerated() {
+                addCandidate(
+                    rawCandidateUrl: imgUrl,
+                    defaultLabel: totalFallback > 1 ? "Ảnh gốc HD #\(idx + 1) (JPG)" : "Ảnh gốc HD (JPG)",
+                    defaultScore: 800 - idx,
+                    mediaType: .image,
+                    fileExtension: "jpg"
+                )
+            }
+        }
+
         let fallbackDisplayUrl = firstRegexMatch(pattern: #""display_url"\s*:\s*"([^"]+)""#, in: unescaped)?
             .group(1)
             .map { sanitizeCandidateUrl($0) } ?? ""
@@ -403,17 +505,28 @@ final class MultiPlatformExtractor {
             desktopUpgradeInfo?.thumbnailUrl ?? "",
             extractMetaContent(html: rawHtml, property: "og:image"),
             fallbackDisplayUrl,
-            fallbackPosterUrl
+            fallbackPosterUrl,
+            combinedImageUrls.first ?? "",
+            htmlFallbackImages.first ?? ""
         )
 
         if ogImage.lowercased().hasPrefix("http") {
-            addCandidate(
-                rawCandidateUrl: ogImage,
-                defaultLabel: candidates.isEmpty ? "Ảnh gốc HD" : "Ảnh bìa (Cover)",
-                defaultScore: 10,
-                mediaType: .image,
-                fileExtension: "jpg"
-            )
+            let sanitizedOg = sanitizeCandidateUrl(ogImage)
+            let ogPathKey = sanitizedOg.components(separatedBy: "?").first ?? sanitizedOg
+            let alreadyHasImageWithSamePath = candidates.contains { cand in
+                guard cand.mediaType == .image else { return false }
+                let candPathKey = cand.url.components(separatedBy: "?").first ?? cand.url
+                return candPathKey == ogPathKey
+            }
+            if !alreadyHasImageWithSamePath && !isStaticJunkUrl(sanitizedOg.lowercased()) {
+                addCandidate(
+                    rawCandidateUrl: ogImage,
+                    defaultLabel: candidates.isEmpty ? "Ảnh gốc HD" : "Ảnh bìa (Cover)",
+                    defaultScore: 10,
+                    mediaType: .image,
+                    fileExtension: "jpg"
+                )
+            }
         }
 
         guard !candidates.isEmpty else { return nil }
@@ -428,16 +541,29 @@ final class MultiPlatformExtractor {
         }
 
         let fallbackDashAudioUrl = candidates.first(where: { $0.mediaType == .audio })?.url
+        let hasAnyVideo = sortedCandidates.contains(where: { $0.mediaType == .video })
+        let hasAnyImage = sortedCandidates.contains(where: { $0.mediaType == .image })
 
         var markedHighest = false
         var finalOptions: [MediaOption] = []
-        for cand in sortedCandidates {
+        for (idx, cand) in sortedCandidates.enumerated() {
             let isHighest: Bool
-            if cand.mediaType == .video && !markedHighest {
-                markedHighest = true
-                isHighest = true
+            if hasAnyVideo {
+                if cand.mediaType == .video && !markedHighest {
+                    markedHighest = true
+                    isHighest = true
+                } else {
+                    isHighest = false
+                }
+            } else if hasAnyImage {
+                if cand.mediaType == .image && !markedHighest {
+                    markedHighest = true
+                    isHighest = true
+                } else {
+                    isHighest = false
+                }
             } else {
-                isHighest = false
+                isHighest = idx == 0
             }
             let resolvedAudioUrl: String?
             if let directAudio = cand.audioUrl {

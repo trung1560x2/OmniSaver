@@ -1,11 +1,11 @@
 {
-    "versionCode":  13,
-    "versionName":  "2.7.1-FullHD",
-    "apkUrl":  "https://github.com/trung1560x2/OmniSaver/releases/download/v2.7.1-FullHD/OmniSaver_iOS27_LiquidGlass_v2.7.1_FullHD.apk",
-    "ipaUrl":  "https://github.com/trung1560x2/OmniSaver/releases/download/v2.7.1-FullHD/OmniSaver_iOS27_LiquidGlass_v2.7.1_FullHD.ipa",
-    "changelog":  "• Sửa triệt để lỗi tải \u0026 lưu Ảnh trên iOS (.ipa): tự động chuyển định dạng WebP/HEIC về JPEG chuẩn trước khi lưu vào Thư viện Ảnh (Photos), kiểm tra trang lỗi HTML, bỏ Origin CDN khi tải ảnh và thông báo rõ nếu thiếu quyền Ảnh\n• Sửa lỗi bỏ sót Story Ảnh Instagram / Slide Ảnh TikTok trên cả iOS và Android (hasPrimaryPhoto)\n• Bổ sung tải ảnh thu nhỏ \u0026 phóng to xem thử kèm Cookie trên iOS (AuthenticatedRemoteImage) giúp xem mượt cả ảnh riêng tư\n• Đồng bộ 100% quy chuẩn đặt tên file tiếng Việt không dấu giữa iOS và Android (dạng Instagram_Story_cua_ka_yungg_HD_720p_48291.mp4 / .jpg, bỏ hẳn chữ cụt \nh_g_c, c_a và bỏ đuôi timestamp thừa trên iOS)",
+    "versionCode":  14,
+    "versionName":  "2.7.2-FullHD",
+    "apkUrl":  "https://github.com/trung1560x2/OmniSaver/releases/download/v2.7.2-FullHD/OmniSaver_iOS27_LiquidGlass_v2.7.2_FullHD.apk",
+    "ipaUrl":  "https://github.com/trung1560x2/OmniSaver/releases/download/v2.7.2-FullHD/OmniSaver_iOS27_LiquidGlass_v2.7.2_FullHD.ipa",
+    "changelog":  "• Sửa triệt để lỗi Trình duyệt Riêng tư bắt nhầm 40 file JS/CSS/Ảnh thành \u0027Video .mp4\u0027 khiến iPhone không tải được ảnh từ bài đăng Instagram/Facebook\n• Bổ sung quét chính xác ảnh độ phân giải cao từ thẻ \u003cimg\u003e \u0026 srcset đang hiển thị trong Trình duyệt Riêng tư (đếm tách bạch \u0027X video • Y ảnh HD\u0027)\n• Tự động chọn mức Ảnh gốc HD đầu tiên làm mặc định khi bài đăng chỉ có Ảnh (cả iOS và Android)",
     "publishedAt":  "2026-12-12",
-    "fileSizeBytes":  5389254,
-    "sha256":  "b985b831f6d298c11d93b03351304744792bc8a5ffe80f296956b17a710af9f7",
+    "fileSizeBytes":  5390482,
+    "sha256":  "c7075080786ba08ba3555f20942d6d708f04380067cd30bb6143438c7c61c4bd",
     "forceUpdate":  false
 }

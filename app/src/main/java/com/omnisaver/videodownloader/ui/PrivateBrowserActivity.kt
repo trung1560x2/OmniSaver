@@ -653,15 +653,59 @@ class PrivateBrowserActivity : AppCompatActivity() {
                         }
                     }
 
+                    var imageUrls = [];
+                    var seenImgPaths = {};
+                    function pushImageUrl(u) {
+                        if (!u || typeof u !== 'string' || u.indexOf('http') !== 0) return;
+                        var lower = u.toLowerCase();
+                        if (lower.indexOf('rsrc.php') !== -1 || lower.indexOf('static.cdninstagram.com') !== -1 ||
+                            lower.indexOf('static.xx.fbcdn.net') !== -1 || lower.indexOf('emoji') !== -1 ||
+                            lower.indexOf('p50x50') !== -1 || lower.indexOf('s50x50') !== -1 ||
+                            lower.indexOf('p100x100') !== -1 || lower.indexOf('s100x100') !== -1 ||
+                            lower.indexOf('s150x150') !== -1 || lower.indexOf('p150x150') !== -1 ||
+                            lower.indexOf('/150x150/') !== -1) return;
+                        var key = u.split('?')[0];
+                        if (!seenImgPaths[key]) {
+                            seenImgPaths[key] = true;
+                            imageUrls.push(u);
+                        }
+                    }
+                    document.querySelectorAll('img').forEach(function(img) {
+                        var nw = img.naturalWidth || 0;
+                        var nh = img.naturalHeight || 0;
+                        var cw = img.clientWidth || 0;
+                        if (nw < 320 && cw < 220) return;
+                        if (nw > 0 && nw === nh && nw <= 200) return;
+                        var bestUrl = '';
+                        var bestW = 0;
+                        var srcset = img.getAttribute('srcset') || '';
+                        if (srcset) {
+                            var parts = srcset.split(',');
+                            for (var s = 0; s < parts.length; s++) {
+                                var seg = parts[s].trim().split(/\s+/);
+                                if (seg.length >= 1 && seg[0].indexOf('http') === 0) {
+                                    var wVal = seg.length >= 2 ? (parseInt(seg[1], 10) || 0) : nw;
+                                    if (wVal >= bestW) {
+                                        bestW = wVal;
+                                        bestUrl = seg[0];
+                                    }
+                                }
+                            }
+                        }
+                        if (!bestUrl) bestUrl = img.currentSrc || img.src || '';
+                        pushImageUrl(bestUrl);
+                    });
+
                     return JSON.stringify({
                         title: document.title || "",
                         url: window.location.href || "",
                         activeVideoSrc: activeVideoSrc || "",
                         activePermalink: activePermalink || "",
+                        imageUrls: imageUrls,
                         html: document.documentElement ? document.documentElement.outerHTML : ""
                     });
                 } catch (e) {
-                    return JSON.stringify({ title: "", url: "", activeVideoSrc: "", activePermalink: "", html: "" });
+                    return JSON.stringify({ title: "", url: "", activeVideoSrc: "", activePermalink: "", imageUrls: [], html: "" });
                 }
             })();
         """.trimIndent()
@@ -677,6 +721,10 @@ class PrivateBrowserActivity : AppCompatActivity() {
                 val resolvedUrl = payload[2]
                 val activeVideoSrc = payload[3]
                 val activePermalink = payload[4]
+                val capturedImageUrls = runCatching {
+                    val arr = org.json.JSONArray(payload.getOrNull(5) ?: "[]")
+                    List(arr.length()) { idx -> arr.optString(idx, "") }.filter { it.startsWith("http") }
+                }.getOrDefault(emptyList())
 
                 val baseEffectiveUrl = resolvedUrl.ifBlank { currentUrl }
                 val effectiveUrl = if (
@@ -705,7 +753,8 @@ class PrivateBrowserActivity : AppCompatActivity() {
                             pageHtml,
                             effectiveUrl,
                             pageTitle,
-                            prioritizedSniffedList
+                            prioritizedSniffedList,
+                            capturedImageUrls
                         )
                     }.getOrNull()
 
@@ -747,7 +796,7 @@ class PrivateBrowserActivity : AppCompatActivity() {
         fallbackUrl: String
     ): List<String> {
         if (rawEvalResult.isNullOrBlank() || rawEvalResult == "null") {
-            return listOf("", "", fallbackUrl, "", "")
+            return listOf("", "", fallbackUrl, "", "", "[]")
         }
         return try {
             // evaluateJavascript returns a JSON-encoded string literal
@@ -762,9 +811,10 @@ class PrivateBrowserActivity : AppCompatActivity() {
             val url = obj.optString("url", fallbackUrl).ifBlank { fallbackUrl }
             val activeVideoSrc = obj.optString("activeVideoSrc", "")
             val activePermalink = obj.optString("activePermalink", "")
-            listOf(title, html, url, activeVideoSrc, activePermalink)
+            val imageUrlsJson = obj.optJSONArray("imageUrls")?.toString() ?: "[]"
+            listOf(title, html, url, activeVideoSrc, activePermalink, imageUrlsJson)
         } catch (_: Exception) {
-            listOf("", "", fallbackUrl, "", "")
+            listOf("", "", fallbackUrl, "", "", "[]")
         }
     }
 

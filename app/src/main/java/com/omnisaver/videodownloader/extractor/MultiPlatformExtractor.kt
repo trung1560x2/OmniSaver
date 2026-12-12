@@ -2969,7 +2969,8 @@ class MultiPlatformExtractor(private val context: Context) {
         rawHtml: String,
         pageUrl: String,
         pageTitle: String? = null,
-        sniffedUrls: List<String> = emptyList()
+        sniffedUrls: List<String> = emptyList(),
+        sniffedImageUrls: List<String> = emptyList()
     ): ExtractedMediaInfo? {
         val cleanUrl = UrlDetector.cleanUrl(pageUrl.ifBlank { "https://www.facebook.com/" })
         val platform = UrlDetector.detectPlatform(cleanUrl)
@@ -3077,10 +3078,54 @@ class MultiPlatformExtractor(private val context: Context) {
             }
         }
 
-        // 1. Inspect WebView sniffed URLs first so we extract any embedded `video_id` from their `efg=` param!
+        fun isStaticJunkUrl(lowerUrl: String): Boolean {
+            val pathPart = lowerUrl.substringBefore('?')
+            if (pathPart.endsWith(".js") || pathPart.endsWith(".css") ||
+                pathPart.endsWith(".woff") || pathPart.endsWith(".woff2") ||
+                pathPart.endsWith(".ttf") || pathPart.endsWith(".otf") ||
+                pathPart.endsWith(".svg") || pathPart.endsWith(".ico") ||
+                pathPart.endsWith(".json") || pathPart.endsWith(".xml") ||
+                pathPart.endsWith(".map") || pathPart.endsWith(".m3u8") ||
+                pathPart.endsWith(".mpd")
+            ) {
+                return true
+            }
+            return lowerUrl.contains("rsrc.php") ||
+                lowerUrl.contains("static.cdninstagram.com") ||
+                lowerUrl.contains("static.xx.fbcdn.net") ||
+                lowerUrl.contains("/logging") ||
+                lowerUrl.contains("/ajax/") ||
+                lowerUrl.contains("/graphql") ||
+                lowerUrl.contains("emoji.php") ||
+                lowerUrl.contains("p50x50") || lowerUrl.contains("s50x50") ||
+                lowerUrl.contains("p100x100") || lowerUrl.contains("s100x100") ||
+                lowerUrl.contains("s150x150") || lowerUrl.contains("p150x150") ||
+                lowerUrl.contains("/150x150/")
+        }
+
+        fun isImageAssetUrl(lowerUrl: String): Boolean {
+            val pathPart = lowerUrl.substringBefore('?')
+            return pathPart.endsWith(".jpg") || pathPart.endsWith(".jpeg") ||
+                pathPart.endsWith(".png") || pathPart.endsWith(".webp") ||
+                pathPart.endsWith(".heic") || pathPart.endsWith(".avif")
+        }
+
+        // 1. Inspect WebView sniffed URLs strictly (never classify JS/CSS/images as .mp4 video)
+        val discoveredImageUrls = ArrayList<String>()
         sniffedUrls.forEachIndexed { idx, sniffed ->
             val lower = sniffed.lowercase(Locale.ROOT)
-            val isAudio = lower.contains(".m4a") || lower.contains(".mp3") || lower.contains("mime=audio")
+            if (isStaticJunkUrl(lower)) return@forEachIndexed
+            val pathPart = lower.substringBefore('?')
+            if (isImageAssetUrl(lower)) {
+                discoveredImageUrls.add(sniffed)
+                return@forEachIndexed
+            }
+            val isAudio = pathPart.endsWith(".m4a") || pathPart.endsWith(".mp3") ||
+                lower.contains(".m4a") || lower.contains("mime=audio")
+            val isRealVideo = pathPart.endsWith(".mp4") || pathPart.endsWith(".mov") ||
+                lower.contains(".mp4") || lower.contains("bytestart=") ||
+                lower.contains("mime_type=video") || lower.contains("video.twimg.com") ||
+                lower.contains("/video/tos/") || inspectFacebookStreamUrl(sniffed).videoId != null
             if (isAudio) {
                 addCandidate(
                     rawCandidateUrl = sniffed,
@@ -3089,7 +3134,7 @@ class MultiPlatformExtractor(private val context: Context) {
                     mediaType = MediaType.AUDIO,
                     extension = "m4a"
                 )
-            } else {
+            } else if (isRealVideo) {
                 addCandidate(
                     rawCandidateUrl = sniffed,
                     defaultLabel = "Video Bắt Trực Tiếp #${idx + 1} (MP4)",
@@ -3098,6 +3143,27 @@ class MultiPlatformExtractor(private val context: Context) {
                     extension = "mp4"
                 )
             }
+        }
+
+        val domImageList = ArrayList<String>()
+        val seenDomImgKeys = HashSet<String>()
+        for (rawImg in sniffedImageUrls + discoveredImageUrls) {
+            val cleanedImg = sanitizeCandidateUrl(rawImg)
+            val lowerImg = cleanedImg.lowercase(Locale.ROOT)
+            if (!cleanedImg.startsWith("http", ignoreCase = true) || isStaticJunkUrl(lowerImg)) continue
+            if (seenDomImgKeys.add(cleanedImg.substringBefore('?'))) {
+                domImageList.add(cleanedImg)
+            }
+        }
+        domImageList.forEachIndexed { idx, imgUrl ->
+            val lbl = if (domImageList.size > 1) "Ảnh gốc HD #${idx + 1} (JPG)" else "Ảnh gốc HD (JPG)"
+            addCandidate(
+                rawCandidateUrl = imgUrl,
+                defaultLabel = lbl,
+                defaultScore = 850 - idx,
+                mediaType = MediaType.IMAGE,
+                extension = "jpg"
+            )
         }
 
         // 2. Parse Facebook / Meta progressive_urls, DASH 1080p `<Representation><BaseURL>`, and HD/SD fields from current page HTML
@@ -3184,7 +3250,30 @@ class MultiPlatformExtractor(private val context: Context) {
             addCandidate(opt.url, opt.qualityLabel, score, opt.mediaType, opt.extension, opt.audioUrl)
         }
 
-        // 6. Extract Thumbnail & Cover Image
+        // 6. Fallback DOM <img> scan if no videos and no sniffed images yet
+        if (candidates.none { it.mediaType == MediaType.VIDEO || it.mediaType == MediaType.IMAGE }) {
+            Regex("""<img[^>]+src\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                .findAll(rawHtml)
+                .forEachIndexed { idx, m ->
+                    val candidateImg = sanitizeCandidateUrl(m.groupValues.getOrNull(1).orEmpty())
+                    val lowerImg = candidateImg.lowercase(Locale.ROOT)
+                    val isSocialCdn = lowerImg.contains("scontent") ||
+                        lowerImg.contains("fbcdn.net") ||
+                        lowerImg.contains("cdninstagram.com") ||
+                        lowerImg.contains("pbs.twimg.com")
+                    if (isSocialCdn && !isStaticJunkUrl(lowerImg) && seenDomImgKeys.add(candidateImg.substringBefore('?'))) {
+                        addCandidate(
+                            rawCandidateUrl = candidateImg,
+                            defaultLabel = "Ảnh gốc HD #${seenDomImgKeys.size} (JPG)",
+                            defaultScore = 820 - idx,
+                            mediaType = MediaType.IMAGE,
+                            extension = "jpg"
+                        )
+                    }
+                }
+        }
+
+        // 7. Extract Thumbnail & Cover Image
         val ogImage = desktopUpgradeInfo?.thumbnailUrl?.takeIf { it.isNotBlank() }
             ?: extractMetaContent(rawHtml, "og:image")
                 .ifBlank {
@@ -3195,11 +3284,16 @@ class MultiPlatformExtractor(private val context: Context) {
                     Regex("""<video[^>]+poster\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
                         .find(rawHtml)?.groupValues?.getOrNull(1)?.let { sanitizeCandidateUrl(it) }.orEmpty()
                 }
+                .ifBlank { domImageList.firstOrNull().orEmpty() }
 
-        if (ogImage.startsWith("http", ignoreCase = true)) {
+        val ogPathKey = ogImage.substringBefore('?')
+        val hasMatchingImageCandidate = candidates.any {
+            it.mediaType == MediaType.IMAGE && it.url.substringBefore('?') == ogPathKey
+        }
+        if (ogImage.startsWith("http", ignoreCase = true) && !hasMatchingImageCandidate) {
             addCandidate(
                 rawCandidateUrl = ogImage,
-                defaultLabel = if (candidates.isEmpty()) "Ảnh gốc HD" else "Ảnh bìa (Cover)",
+                defaultLabel = if (candidates.isEmpty()) "Ảnh gốc HD (JPG)" else "Ảnh bìa (Cover)",
                 defaultScore = 10,
                 mediaType = MediaType.IMAGE,
                 extension = "jpg"
@@ -3210,14 +3304,16 @@ class MultiPlatformExtractor(private val context: Context) {
 
         val sortedCandidates = candidates.sortedWith(
             compareByDescending<ScoredStreamCandidate> { it.mediaType == MediaType.VIDEO }
+                .thenByDescending { it.mediaType == MediaType.IMAGE }
                 .thenByDescending { it.score }
         )
 
         val fallbackDashAudioUrl = candidates.firstOrNull { it.mediaType == MediaType.AUDIO }?.url
+        val hasAnyVideo = sortedCandidates.any { it.mediaType == MediaType.VIDEO }
 
         var markedHighest = false
         val finalOptions = sortedCandidates.map { cand ->
-            val isHighest = if (cand.mediaType == MediaType.VIDEO && !markedHighest) {
+            val isHighest = if (!markedHighest && ((hasAnyVideo && cand.mediaType == MediaType.VIDEO) || (!hasAnyVideo && cand.mediaType == MediaType.IMAGE))) {
                 markedHighest = true
                 true
             } else {
