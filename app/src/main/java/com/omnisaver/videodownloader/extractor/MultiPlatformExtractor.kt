@@ -154,7 +154,7 @@ class MultiPlatformExtractor(private val context: Context) {
                 MediaType.IMAGE -> if (groupKey == "main") "cover" else "image"
                 MediaType.VIDEO -> {
                     val lower = opt.qualityLabel.lowercase(Locale.ROOT)
-                    when {
+                    val baseTier = when {
                         lower.contains("2160") || lower.contains("4k") -> "2160p"
                         lower.contains("1440") || lower.contains("2k") -> "1440p"
                         lower.contains("1080") || lower.contains("full hd") -> "1080p"
@@ -164,6 +164,11 @@ class MultiPlatformExtractor(private val context: Context) {
                         lower.contains("360") || lower.contains("sd") -> "360p"
                         lower.contains("240") -> "240p"
                         else -> lower.trim()
+                    }
+                    when {
+                        lower.contains("(vp9)") -> "${baseTier}_vp9"
+                        lower.contains("(av1)") -> "${baseTier}_av1"
+                        else -> baseTier
                     }
                 }
             }
@@ -915,7 +920,9 @@ class MultiPlatformExtractor(private val context: Context) {
         val videoId: String?,
         val qualityLabel: String?,
         val resolutionScore: Int,
-        val isAudioOnly: Boolean
+        val isAudioOnly: Boolean,
+        val codecTag: String = "",
+        val isVp9OrAv1: Boolean = false
     )
 
     private data class ScoredStreamCandidate(
@@ -999,23 +1006,39 @@ class MultiPlatformExtractor(private val context: Context) {
         val crfTier = Regex("""_q(90|80|70|60|50|40|30|20)(?:$|[._-])""")
             .find(vencodeTag)?.groupValues?.getOrNull(1)?.toIntOrNull()
 
-        val (label, score) = when {
-            resToken == 2160 -> "4K Ultra HD 2160p (MP4)" to 2160
-            resToken == 1440 -> "2K QHD 1440p (MP4)" to 1440
-            resToken == 1080 || resToken == 1920 || crfTier == 90 -> "Full HD 1080p (MP4)" to 1080
-            resToken == 720 || resToken == 1280 || crfTier == 80 -> "HD 720p (MP4)" to 720
-            crfTier == 70 -> "HD 640p (MP4)" to 640
-            isExplicitHd -> "HD 720p / 1080p (MP4)" to 880
-            resToken == 540 || crfTier == 60 -> "qHD 540p (MP4)" to 540
-            resToken == 480 || crfTier == 50 -> "SD 480p (MP4)" to 480
-            resToken == 360 || crfTier == 40 || isExplicitSd -> "SD 360p (MP4)" to 360
-            resToken == 240 || crfTier == 30 || crfTier == 20 -> "SD 240p (MP4)" to 240
-            vencodeTag.contains("hd") || vencodeTag.contains("high") -> "HD 720p / 1080p (MP4)" to 880
-            vencodeTag.contains("sd") -> "SD 360p (MP4)" to 360
+        val codecTag = when {
+            vencodeTag.contains("vp9") || vencodeTag.contains("vp09") -> "vp9"
+            vencodeTag.contains("av1") || vencodeTag.contains("av01") -> "av1"
+            vencodeTag.contains("hevc") || vencodeTag.contains("hvc1") || vencodeTag.contains("hev1") || vencodeTag.contains("h265") -> "hevc"
+            vencodeTag.contains("h264") || vencodeTag.contains("avc") || vencodeTag.contains("progressive") ||
+                vencodeTag.contains("sve_hd") || vencodeTag.contains("sve_sd") -> "avc1"
+            else -> ""
+        }
+        val isVp9OrAv1 = codecTag == "vp9" || codecTag == "av1"
+
+        val (rawLabel, rawScore) = when {
+            resToken == 2160 -> "4K Ultra HD 2160p" to 2160
+            resToken == 1440 -> "2K QHD 1440p" to 1440
+            resToken == 1080 || resToken == 1920 || crfTier == 90 -> "Full HD 1080p" to 1080
+            resToken == 720 || resToken == 1280 || crfTier == 80 -> "HD 720p" to 720
+            crfTier == 70 -> "HD 640p" to 640
+            isExplicitHd -> "HD 720p / 1080p" to 880
+            resToken == 540 || crfTier == 60 -> "qHD 540p" to 540
+            resToken == 480 || crfTier == 50 -> "SD 480p" to 480
+            resToken == 360 || crfTier == 40 || isExplicitSd -> "SD 360p" to 360
+            resToken == 240 || crfTier == 30 || crfTier == 20 -> "SD 240p" to 240
+            vencodeTag.contains("hd") || vencodeTag.contains("high") -> "HD 720p / 1080p" to 880
+            vencodeTag.contains("sd") -> "SD 360p" to 360
             else -> null to 0
         }
 
-        return FacebookEfgMeta(videoId, label, score, false)
+        val (finalLabel, finalScore) = when (codecTag) {
+            "vp9" -> (rawLabel?.let { "$it (VP9)" }) to minOf(rawScore.coerceAtLeast(240), 320)
+            "av1" -> (rawLabel?.let { "$it (AV1)" }) to minOf(rawScore.coerceAtLeast(240), 420)
+            else -> (rawLabel?.let { "$it (MP4)" }) to rawScore
+        }
+
+        return FacebookEfgMeta(videoId, finalLabel, finalScore, false, codecTag, isVp9OrAv1)
     }
 
     private fun isFacebookDashVideoOnlyUrl(rawUrl: String): Boolean {
@@ -1031,8 +1054,18 @@ class MultiPlatformExtractor(private val context: Context) {
         }.getOrNull() ?: return false
 
         if (decodedJsonStr.contains("progressive")) return false
-        if (decodedJsonStr.contains("audio") || decodedJsonStr.contains("heaac")) return false
-        return decodedJsonStr.contains("\"dash_") || decodedJsonStr.contains("dash_r2") || decodedJsonStr.contains("dash_vp9") || decodedJsonStr.contains("dash_h264")
+        if (decodedJsonStr.contains("audio") || decodedJsonStr.contains("heaac") ||
+            decodedJsonStr.contains("opus") || decodedJsonStr.contains("mp4a")
+        ) return false
+        return decodedJsonStr.contains("\"dash_") ||
+            decodedJsonStr.contains("dash_r2") ||
+            decodedJsonStr.contains("dash_vp9") ||
+            decodedJsonStr.contains("dash_h264") ||
+            decodedJsonStr.contains("dash_av1") ||
+            decodedJsonStr.contains("dash_hevc") ||
+            decodedJsonStr.contains("dash_hvc1") ||
+            decodedJsonStr.contains("sve_dash") ||
+            decodedJsonStr.contains("xpv_dash")
     }
 
     private fun extractFacebookVideoIdFromText(text: String): String? {
@@ -1197,7 +1230,7 @@ class MultiPlatformExtractor(private val context: Context) {
                 .containsMatchIn(afterSlice)
 
             when {
-                isHdMeta -> register(url, "HD 720p / 1080p Gốc (MP4)", 1050, isTargetSlice, null)
+                isHdMeta -> register(url, "HD 720p / 1080p Gốc (MP4)", 1120, isTargetSlice, null)
                 isSdMeta -> register(url, "SD 360p (MP4)", 380, isTargetSlice, null)
                 else -> register(url, "HD Video (MP4)", 740, isTargetSlice, null)
             }
@@ -1212,7 +1245,7 @@ class MultiPlatformExtractor(private val context: Context) {
         )
         for (regex in classicHdPatterns) {
             regex.findAll(region).forEach { m ->
-                register(m.groupValues.getOrNull(1), "HD 720p / 1080p Gốc (MP4)", 1040, isTargetSlice, null)
+                register(m.groupValues.getOrNull(1), "HD 720p / 1080p Gốc (MP4)", 1110, isTargetSlice, null)
             }
         }
 
@@ -1238,10 +1271,47 @@ class MultiPlatformExtractor(private val context: Context) {
         val mpdBlocks = mpdRegex.findAll(xmlReady).map { it.value }.toList()
             .ifEmpty { listOf(xmlReady) }
 
-        val repRegex = Regex(
-            """<Representation\b([^>]*)>[\s\S]*?<BaseURL>\s*(https?:[^<\s"']+)\s*</BaseURL>""",
+        val adaptRegex = Regex("""<AdaptationSet\b([^>]*)>([\s\S]*?)</AdaptationSet>""", RegexOption.IGNORE_CASE)
+        val repBodyRegex = Regex(
+            """<Representation\b([^>]*)>((?:(?!</Representation>)[\s\S])*?)</Representation>""",
             RegexOption.IGNORE_CASE
         )
+        val baseUrlTagRegex = Regex("""<BaseURL>\s*(https?:[^<\s"']+)\s*</BaseURL>""", RegexOption.IGNORE_CASE)
+
+        fun scoreDashVideo(res: Int, combinedLower: String, efg: FacebookEfgMeta): Pair<String, Int> {
+            val isVp9 = combinedLower.contains("vp09") || combinedLower.contains("vp9") || efg.codecTag == "vp9"
+            val isAv1 = combinedLower.contains("av01") || combinedLower.contains("av1") || efg.codecTag == "av1"
+            val isUniversalAvcOrHevc = !isVp9 && !isAv1 && (
+                combinedLower.contains("avc1") || combinedLower.contains("hvc1") || combinedLower.contains("hev1") ||
+                    efg.codecTag == "avc1" || efg.codecTag == "hevc"
+                )
+            val baseResLabel = when {
+                res >= 1080 -> "Full HD 1080p"
+                res >= 720 -> "HD 720p"
+                res >= 540 -> "qHD 540p"
+                res >= 480 -> "SD 480p"
+                res > 0 -> "SD ${res}p"
+                combinedLower.contains("fbqualityclass=\"hd\"") -> "Full HD 1080p/720p"
+                else -> "SD Video"
+            }
+            return when {
+                isVp9 -> "$baseResLabel (VP9)" to minOf(res.coerceAtLeast(240), 320)
+                isAv1 -> "$baseResLabel (AV1)" to minOf(res.coerceAtLeast(240), 420)
+                else -> {
+                    val codecBonus = if (isUniversalAvcOrHevc) 70 else 0
+                    val score = when {
+                        res >= 1080 -> 1150 + codecBonus
+                        res >= 720 -> 950 + codecBonus
+                        res >= 540 -> 540 + codecBonus
+                        res >= 480 -> 480 + codecBonus
+                        res > 0 -> res + codecBonus
+                        combinedLower.contains("fbqualityclass=\"hd\"") -> 980 + codecBonus
+                        else -> 360
+                    }
+                    "$baseResLabel (MP4)" to score
+                }
+            }
+        }
 
         var bestDashAudioUrl: String? = null
         val audioByVideoId = LinkedHashMap<String, String>()
@@ -1270,23 +1340,34 @@ class MultiPlatformExtractor(private val context: Context) {
         }
 
         for (mpdBlock in mpdBlocks) {
-            val repMatches = repRegex.findAll(mpdBlock).toList()
-            if (repMatches.isEmpty()) continue
+            val adaptSets = adaptRegex.findAll(mpdBlock)
+                .map { it.groupValues[1] to it.groupValues[2] }
+                .toList()
+                .ifEmpty { listOf("" to mpdBlock) }
+
+            val parsedReps = ArrayList<Triple<String, String, String>>()
+            for ((adaptAttrs, adaptBody) in adaptSets) {
+                for (rm in repBodyRegex.findAll(adaptBody)) {
+                    val repAttrs = rm.groupValues[1]
+                    val repBody = rm.groupValues[2]
+                    val rawBaseUrl = baseUrlTagRegex.find(repBody)?.groupValues?.getOrNull(1) ?: continue
+                    val cleanedUrl = sanitizeCandidateUrl(rawBaseUrl)
+                    parsedReps.add(Triple("$adaptAttrs $repAttrs", repBody, cleanedUrl))
+                }
+            }
+            if (parsedReps.isEmpty()) continue
 
             // First pass per MPD: find the highest-bitrate DASH Audio track (`audio/mp4` / `mp4a`) for THIS MPD block
             var mpdAudioUrl: String? = null
             var mpdAudioBandwidth = -1L
 
-            for (rm in repMatches) {
-                val attrs = rm.groupValues[1]
-                val rawBaseUrl = rm.groupValues[2]
-                val cleanedUrl = sanitizeCandidateUrl(rawBaseUrl)
+            for ((combinedAttrs, _, cleanedUrl) in parsedReps) {
                 val efg = inspectFacebookStreamUrl(cleanedUrl)
                 val isAudio = efg.isAudioOnly ||
-                    attrs.contains("audio", ignoreCase = true) ||
-                    attrs.contains("mp4a", ignoreCase = true)
+                    combinedAttrs.contains("audio", ignoreCase = true) ||
+                    combinedAttrs.contains("mp4a", ignoreCase = true)
                 if (isAudio) {
-                    val bw = Regex("""bandwidth\s*=\s*"(\d+)"""").find(attrs)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 64000L
+                    val bw = Regex("""bandwidth\s*=\s*"(\d+)"""").find(combinedAttrs)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 64000L
                     if (bw > mpdAudioBandwidth) {
                         mpdAudioBandwidth = bw
                         mpdAudioUrl = cleanedUrl
@@ -1302,38 +1383,23 @@ class MultiPlatformExtractor(private val context: Context) {
             }
 
             // Second pass per MPD: register DASH Video `<Representation>` tracks paired with their exact `videoId` audio or `mpdAudioUrl`
-            for (rm in repMatches) {
-                val attrs = rm.groupValues[1]
-                val rawBaseUrl = rm.groupValues[2]
-                val cleanedUrl = sanitizeCandidateUrl(rawBaseUrl)
+            for ((combinedAttrs, _, cleanedUrl) in parsedReps) {
                 val efg = inspectFacebookStreamUrl(cleanedUrl)
+                val lowerCombined = combinedAttrs.lowercase(Locale.ROOT)
                 val isAudio = efg.isAudioOnly ||
-                    attrs.contains("audio", ignoreCase = true) ||
-                    attrs.contains("mp4a", ignoreCase = true)
+                    lowerCombined.contains("audio") ||
+                    lowerCombined.contains("mp4a")
                 if (isAudio) continue
 
                 val fbQualityLabel = Regex("""FBQualityLabel\s*=\s*"([^"]+)"""", RegexOption.IGNORE_CASE)
-                    .find(attrs)?.groupValues?.getOrNull(1).orEmpty()
+                    .find(combinedAttrs)?.groupValues?.getOrNull(1).orEmpty()
                 val labelRes = Regex("""(\d{3,4})""").find(fbQualityLabel)?.groupValues?.getOrNull(1)?.toIntOrNull()
-                val width = Regex("""\bwidth\s*=\s*"(\d+)"""").find(attrs)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-                val height = Regex("""\bheight\s*=\s*"(\d+)"""").find(attrs)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                val width = Regex("""\bwidth\s*=\s*"(\d+)"""").find(combinedAttrs)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                val height = Regex("""\bheight\s*=\s*"(\d+)"""").find(combinedAttrs)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
                 val shortSide = if (width > 0 && height > 0) minOf(width, height) else maxOf(width, height)
 
-                val isAvcOrHevc = attrs.contains("avc1", ignoreCase = true) ||
-                    attrs.contains("hvc1", ignoreCase = true) ||
-                    attrs.contains("hev1", ignoreCase = true)
-                val codecBonus = if (isAvcOrHevc) 30 else 0
-
-                val res = labelRes ?: efg.resolutionScore.takeIf { it > 0 } ?: shortSide
-                val (dashLabel, dashScore) = when {
-                    res >= 1080 -> "Full HD 1080p (MP4)" to (1150 + codecBonus)
-                    res >= 720 -> "HD 720p (MP4)" to (950 + codecBonus)
-                    res >= 540 -> "qHD 540p (MP4)" to (540 + codecBonus)
-                    res >= 480 -> "SD 480p (MP4)" to (480 + codecBonus)
-                    res > 0 -> "SD ${res}p (MP4)" to (res + codecBonus)
-                    attrs.contains("FBQualityClass=\"hd\"", ignoreCase = true) -> "Full HD 1080p/720p (MP4)" to (980 + codecBonus)
-                    else -> "SD Video (MP4)" to 360
-                }
+                val res = labelRes ?: shortSide.takeIf { it > 0 } ?: efg.resolutionScore
+                val (dashLabel, dashScore) = scoreDashVideo(res, lowerCombined, efg)
                 val exactAudio = efg.videoId?.let { audioByVideoId[it] } ?: mpdAudioUrl ?: bestDashAudioUrl
                 register(cleanedUrl, dashLabel, dashScore, isTargetSlice, exactAudio)
             }
@@ -1346,20 +1412,18 @@ class MultiPlatformExtractor(private val context: Context) {
             val start = (jm.range.first - 260).coerceAtLeast(0)
             val end = (jm.range.last + 260).coerceAtMost(region.length)
             val ctx = region.substring(start, end)
+            val lowerCtx = ctx.lowercase(Locale.ROOT)
             val isAudio = efg.isAudioOnly ||
-                ctx.contains("audio/mp4", ignoreCase = true) ||
-                ctx.contains("mp4a", ignoreCase = true)
+                lowerCtx.contains("audio/mp4") ||
+                lowerCtx.contains("mp4a")
             if (isAudio) continue
 
             val width = Regex(""""width"\s*:\s*(\d+)""").find(ctx)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
             val height = Regex(""""height"\s*:\s*(\d+)""").find(ctx)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
             val shortSide = if (width > 0 && height > 0) minOf(width, height) else maxOf(width, height)
-            val isAvc1 = ctx.contains("avc1", ignoreCase = true)
-            val codecBonus = if (isAvc1) 30 else 0
-            val res = efg.resolutionScore.takeIf { it > 0 } ?: shortSide
-            if (res >= 720) {
-                val label = if (res >= 1080) "Full HD 1080p (MP4)" else "HD 720p (MP4)"
-                val score = (if (res >= 1080) 1150 else 950) + codecBonus
+            val res = shortSide.takeIf { it > 0 } ?: efg.resolutionScore
+            if (res >= 480) {
+                val (label, score) = scoreDashVideo(res, lowerCtx, efg)
                 val exactAudio = efg.videoId?.let { audioByVideoId[it] } ?: bestDashAudioUrl
                 register(cleanedUrl, label, score, isTargetSlice, exactAudio)
             }
@@ -1428,9 +1492,16 @@ class MultiPlatformExtractor(private val context: Context) {
             }
 
             val bonus = if (isTargetSlice || (targetVideoId != null && efgMeta.videoId == targetVideoId)) 250 else 0
-            val bestScore = max(defaultScore, efgMeta.resolutionScore)
+            val isVp9 = defaultLabel.contains("(VP9)", ignoreCase = true) || efgMeta.codecTag == "vp9"
+            val isAv1 = defaultLabel.contains("(AV1)", ignoreCase = true) || efgMeta.codecTag == "av1"
+            val bestScore = when {
+                isVp9 -> minOf(defaultScore.coerceAtLeast(240), 320)
+                isAv1 -> minOf(defaultScore.coerceAtLeast(240), 420)
+                else -> max(defaultScore, efgMeta.resolutionScore)
+            }
             val effectiveScore = bestScore + bonus
             val effectiveLabel = when {
+                isVp9 || isAv1 -> defaultLabel
                 bestScore >= 1080 -> if (defaultScore >= efgMeta.resolutionScore && defaultScore >= 1080) defaultLabel else (efgMeta.qualityLabel ?: "Full HD 1080p (MP4)")
                 bestScore >= 720 -> if (defaultScore >= efgMeta.resolutionScore && defaultScore >= 720) defaultLabel else (efgMeta.qualityLabel ?: "HD 720p (MP4)")
                 defaultScore > efgMeta.resolutionScore -> defaultLabel
@@ -1982,9 +2053,8 @@ class MultiPlatformExtractor(private val context: Context) {
                     false
                 }
                 val resolvedAudioUrl = cand.audioUrl
-                    ?: cand.videoId?.let { audioByVid[it] }
                     ?: if (cand.mediaType == MediaType.VIDEO && isFacebookDashVideoOnlyUrl(cand.url)) {
-                        fallbackDashAudioUrl
+                        cand.videoId?.let { audioByVid[it] } ?: fallbackDashAudioUrl
                     } else {
                         null
                     }
@@ -2007,8 +2077,7 @@ class MultiPlatformExtractor(private val context: Context) {
             for ((vidKey, vidList) in secondaryByVid) {
                 val bestExtra = vidList.maxByOrNull { it.score } ?: continue
                 val resolvedAudioUrl = bestExtra.audioUrl
-                    ?: audioByVid[vidKey]
-                    ?: if (isFacebookDashVideoOnlyUrl(bestExtra.url)) fallbackDashAudioUrl else null
+                    ?: if (isFacebookDashVideoOnlyUrl(bestExtra.url)) (audioByVid[vidKey] ?: fallbackDashAudioUrl) else null
                 options.add(
                     MediaOption(
                         url = bestExtra.url,
@@ -3636,6 +3705,13 @@ class MultiPlatformExtractor(private val context: Context) {
             runCatching {
                 cleaned = URLDecoder.decode(cleaned, "UTF-8")
             }
+        }
+        val lower = cleaned.lowercase(Locale.ROOT)
+        if (lower.contains("fbcdn.net") || lower.contains("cdninstagram.com")) {
+            cleaned = cleaned
+                .replace(Regex("""([?&])byte(?:start|end)=\d+&?""", RegexOption.IGNORE_CASE), "$1")
+                .replace("?&", "?")
+                .trimEnd('?', '&')
         }
         return cleaned
     }

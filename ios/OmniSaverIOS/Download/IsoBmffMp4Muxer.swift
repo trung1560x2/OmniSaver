@@ -53,14 +53,12 @@ enum IsoBmffMp4Muxer {
             return false
         }
 
-        let videoInputSize = fileSize(at: videoFile)
-
         // Primary path: Codec-agnostic binary ISO-BMFF Fragmented MP4 de-fragmenting muxer
         let isoSuccess = await Task.detached(priority: .userInitiated) {
             muxIsoBmffFragmentedMp4(videoFile: videoFile, audioFile: audioFile, outputFile: outputFile)
         }.value
 
-        if isoSuccess, fm.fileExists(atPath: outputFile.path), fileSize(at: outputFile) > videoInputSize {
+        if isoSuccess, fm.fileExists(atPath: outputFile.path), fileSize(at: outputFile) > 2048 {
             return true
         }
 
@@ -80,7 +78,7 @@ enum IsoBmffMp4Muxer {
         let v = parseFmp4File(videoFile)
         let a = parseFmp4File(audioFile)
 
-        guard let ftyp = v.ftypBox,
+        guard v.ftypBox != nil,
               let vMvhd = v.mvhdBox,
               v.tkhdBox != nil, v.mdhdBox != nil, v.hdlrBox != nil,
               v.mediaHeaderBox != nil, v.dinfBox != nil, v.stsdBox != nil,
@@ -89,6 +87,8 @@ enum IsoBmffMp4Muxer {
               !v.chunks.isEmpty, !a.chunks.isEmpty else {
             return false
         }
+
+        let standardFtyp = buildStandardMp4FtypBox(stsdBox: v.stsdBox ?? [])
 
         let mvhdScale: UInt64
         if v.mvhdTimescale > 0 {
@@ -99,12 +99,9 @@ enum IsoBmffMp4Muxer {
             mvhdScale = 1000
         }
 
-        let mvhdDur: UInt64
-        if v.mdhdTimescale > 0 {
-            mvhdDur = (v.totalDuration * mvhdScale) / v.mdhdTimescale
-        } else {
-            mvhdDur = v.totalDuration
-        }
+        let videoMvhdDur = v.mdhdTimescale > 0 ? (v.totalDuration * mvhdScale) / v.mdhdTimescale : v.totalDuration
+        let audioMvhdDur = a.mdhdTimescale > 0 ? (a.totalDuration * mvhdScale) / a.mdhdTimescale : 0
+        let mvhdDur = max(videoMvhdDur, audioMvhdDur)
 
         var mvhd = vMvhd
         guard mvhd.count >= 12 else { return false }
@@ -127,7 +124,7 @@ enum IsoBmffMp4Muxer {
             ])
         )
 
-        let mdatDataStart = UInt64(ftyp.count + dummyMoov.count + 8)
+        let mdatDataStart = UInt64(standardFtyp.count + dummyMoov.count + 8)
         var realVOffsets = [UInt64](repeating: 0, count: v.chunks.count)
         var curOffset = mdatDataStart
         for i in v.chunks.indices {
@@ -167,7 +164,7 @@ enum IsoBmffMp4Muxer {
         }
 
         do {
-            try outHandle.write(contentsOf: Data(ftyp))
+            try outHandle.write(contentsOf: Data(standardFtyp))
             try outHandle.write(contentsOf: Data(finalMoov))
 
             var mdatHeader = [UInt8](repeating: 0, count: 8)
@@ -208,8 +205,27 @@ enum IsoBmffMp4Muxer {
         }
 
         let outBytes = fileSize(at: outputFile)
-        let inVideoBytes = fileSize(at: videoFile)
-        return outBytes > inVideoBytes + 1024
+        let expectedMinBytes = UInt64(standardFtyp.count + finalMoov.count + 8) + v.totalDataBytes + a.totalDataBytes
+        return outBytes >= expectedMinBytes && outBytes > 2048
+    }
+
+    private static func buildStandardMp4FtypBox(stsdBox: [UInt8]) -> [UInt8] {
+        var brands: [String] = ["isom", "iso2", "mp41", "avc1"]
+        let stsdStr = String(bytes: stsdBox, encoding: .isoLatin1) ?? ""
+        if stsdStr.contains("av01") {
+            brands.append("av01")
+        }
+        if stsdStr.contains("hvc1") || stsdStr.contains("hev1") {
+            brands.append("hvc1")
+        }
+        var payload: [UInt8] = []
+        payload.reserveCapacity(8 + brands.count * 4)
+        payload.append(contentsOf: "isom".utf8.prefix(4))
+        appendU32(&payload, 0x0000_0200)
+        for brand in brands {
+            payload.append(contentsOf: brand.utf8.prefix(4))
+        }
+        return makeMp4Box("ftyp", payload)
     }
 
     // MARK: - Secondary Path: AVFoundation Passthrough Muxer
@@ -321,7 +337,7 @@ enum IsoBmffMp4Muxer {
                         try handle.seek(toOffset: pos)
                         if let boxData = try handle.read(upToCount: Int(sz)), boxData.count == Int(sz) {
                             let bytes = [UInt8](boxData)
-                            parseMoofBox(bytes, moofFileOffset: pos, moofSize: bytes.count, t: t)
+                            parseMoofBox(bytes, moofFileOffset: pos, moofSize: bytes.count, fileLength: fileLen, t: t)
                         }
                     }
                 default:
@@ -368,8 +384,11 @@ enum IsoBmffMp4Muxer {
                     }
                 }
             case "hdlr":
-                if t.hdlrBox == nil {
-                    t.hdlrBox = Array(moov[pos..<boxEnd])
+                if t.hdlrBox == nil, sz >= 20 {
+                    let handlerType = String(bytes: moov[(pos + 16)..<(pos + 20)], encoding: .ascii) ?? ""
+                    if handlerType == "vide" || handlerType == "soun" {
+                        t.hdlrBox = Array(moov[pos..<boxEnd])
+                    }
                 }
             case "vmhd", "smhd":
                 t.mediaHeaderBox = Array(moov[pos..<boxEnd])
@@ -394,7 +413,7 @@ enum IsoBmffMp4Muxer {
         }
     }
 
-    private static func parseMoofBox(_ moof: [UInt8], moofFileOffset: UInt64, moofSize: Int, t: ParsedFmp4Track) {
+    private static func parseMoofBox(_ moof: [UInt8], moofFileOffset: UInt64, moofSize: Int, fileLength: UInt64, t: ParsedFmp4Track) {
         var pos = 8
         while pos + 8 <= moofSize {
             let sz = Int(readU32(moof, pos))
@@ -408,6 +427,7 @@ enum IsoBmffMp4Muxer {
                 var defDur = t.defaultSampleDuration
                 var defSize = t.defaultSampleSize
                 var defFlags = t.defaultSampleFlags
+                var implicitDataOff = Int64(moofSize + 8)
 
                 while c + 8 <= trafEnd {
                     let sSz = Int(readU32(moof, c))
@@ -442,10 +462,12 @@ enum IsoBmffMp4Muxer {
                     } else if sType == "trun" && c + 16 <= sEnd {
                         let sc = Int(readU32(moof, c + 12))
                         var p = c + 16
-                        var dataOff = Int32(moofSize + 8)
+                        let dataOff: Int32
                         if (flags & 0x01) != 0 && p + 4 <= sEnd {
                             dataOff = readI32(moof, p)
                             p += 4
+                        } else {
+                            dataOff = Int32(clamping: implicitDataOff)
                         }
                         var firstFlags = defFlags
                         if (flags & 0x04) != 0 && p + 4 <= sEnd {
@@ -453,52 +475,71 @@ enum IsoBmffMp4Muxer {
                             p += 4
                         }
 
+                        var runDurations: [UInt64] = []
+                        var runSizes: [UInt64] = []
+                        var runFlags: [UInt64] = []
+                        var runCts: [Int32] = []
+                        var runDurationSum: UInt64 = 0
                         var chunkBytes = 0
-                        for i in 0..<sc {
-                            let dur: UInt64
-                            if (flags & 0x100) != 0 && p + 4 <= sEnd {
-                                dur = readU32(moof, p)
-                                p += 4
-                            } else {
-                                dur = defDur
-                            }
 
-                            let smpSz: UInt64
-                            if (flags & 0x200) != 0 && p + 4 <= sEnd {
-                                smpSz = readU32(moof, p)
-                                p += 4
-                            } else {
-                                smpSz = defSize
-                            }
+                        if sc > 0 && sc <= 2_000_000 {
+                            runDurations.reserveCapacity(sc)
+                            runSizes.reserveCapacity(sc)
+                            runFlags.reserveCapacity(sc)
+                            runCts.reserveCapacity(sc)
 
-                            let smpFl: UInt64
-                            if (flags & 0x400) != 0 && p + 4 <= sEnd {
-                                smpFl = readU32(moof, p)
-                                p += 4
-                            } else if i == 0 {
-                                smpFl = firstFlags
-                            } else {
-                                smpFl = defFlags
-                            }
+                            for i in 0..<sc {
+                                let dur: UInt64
+                                if (flags & 0x100) != 0 && p + 4 <= sEnd {
+                                    dur = readU32(moof, p)
+                                    p += 4
+                                } else {
+                                    dur = defDur
+                                }
 
-                            let cts: Int32
-                            if (flags & 0x800) != 0 && p + 4 <= sEnd {
-                                cts = readI32(moof, p)
-                                p += 4
-                            } else {
-                                cts = 0
-                            }
+                                let smpSz: UInt64
+                                if (flags & 0x200) != 0 && p + 4 <= sEnd {
+                                    smpSz = readU32(moof, p)
+                                    p += 4
+                                } else {
+                                    smpSz = defSize
+                                }
 
-                            t.sampleDurations.append(dur)
-                            t.sampleSizes.append(smpSz)
-                            t.sampleFlags.append(smpFl)
-                            t.sampleCtsOffsets.append(cts)
-                            t.totalDuration += dur
-                            chunkBytes += Int(smpSz)
+                                let smpFl: UInt64
+                                if (flags & 0x400) != 0 && p + 4 <= sEnd {
+                                    smpFl = readU32(moof, p)
+                                    p += 4
+                                } else if i == 0 {
+                                    smpFl = firstFlags
+                                } else {
+                                    smpFl = defFlags
+                                }
+
+                                let cts: Int32
+                                if (flags & 0x800) != 0 && p + 4 <= sEnd {
+                                    cts = readI32(moof, p)
+                                    p += 4
+                                } else {
+                                    cts = 0
+                                }
+
+                                runDurations.append(dur)
+                                runSizes.append(smpSz)
+                                runFlags.append(smpFl)
+                                runCts.append(cts)
+                                runDurationSum += dur
+                                chunkBytes += Int(smpSz)
+                            }
                         }
 
                         let signedChunkOffset = Int64(bitPattern: baseDataOffset) + Int64(dataOff)
-                        if sc > 0 && chunkBytes > 0 && signedChunkOffset >= 0 {
+                        if sc > 0 && chunkBytes > 0 && signedChunkOffset >= 0 &&
+                            UInt64(signedChunkOffset) + UInt64(chunkBytes) <= fileLength {
+                            t.sampleDurations.append(contentsOf: runDurations)
+                            t.sampleSizes.append(contentsOf: runSizes)
+                            t.sampleFlags.append(contentsOf: runFlags)
+                            t.sampleCtsOffsets.append(contentsOf: runCts)
+                            t.totalDuration += runDurationSum
                             t.chunks.append(
                                 Fmp4ChunkRun(
                                     sourceOffset: UInt64(signedChunkOffset),
@@ -507,6 +548,7 @@ enum IsoBmffMp4Muxer {
                                 )
                             )
                             t.totalDataBytes += UInt64(chunkBytes)
+                            implicitDataOff = Int64(dataOff) + Int64(chunkBytes)
                         }
                     }
 
@@ -527,13 +569,24 @@ enum IsoBmffMp4Muxer {
         chunkOffsets: [UInt64],
         isVideo: Bool
     ) -> [UInt8] {
+        let fallbackDur: UInt64 = isVideo ? max(1, t.mdhdTimescale / 30) : 1024
+        let effectiveDurations: [UInt64]
+        let effectiveTotalDur: UInt64
+        if t.totalDuration == 0 && !t.sampleDurations.isEmpty {
+            effectiveDurations = [UInt64](repeating: fallbackDur, count: t.sampleDurations.count)
+            effectiveTotalDur = fallbackDur * UInt64(t.sampleDurations.count)
+        } else {
+            effectiveDurations = t.sampleDurations
+            effectiveTotalDur = t.totalDuration
+        }
+
         var tkhd = t.tkhdBox ?? []
         if tkhd.count >= 12 {
             let tkhdVer = Int(tkhd[8])
             tkhd[9] = 0
             tkhd[10] = 0
             tkhd[11] = 3 // track_enabled | track_in_movie
-            let scaledDur = t.mdhdTimescale > 0 ? (t.totalDuration * mvhdTimescale) / t.mdhdTimescale : t.totalDuration
+            let scaledDur = t.mdhdTimescale > 0 ? (effectiveTotalDur * mvhdTimescale) / t.mdhdTimescale : effectiveTotalDur
             if tkhdVer == 1 && tkhd.count >= 44 {
                 writeU32(&tkhd, 28, trackId)
                 writeU64(&tkhd, 36, scaledDur)
@@ -547,13 +600,13 @@ enum IsoBmffMp4Muxer {
         if mdhd.count >= 12 {
             let mdhdVer = Int(mdhd[8])
             if mdhdVer == 1 && mdhd.count >= 40 {
-                writeU64(&mdhd, 32, t.totalDuration)
+                writeU64(&mdhd, 32, effectiveTotalDur)
             } else if mdhd.count >= 28 {
-                writeU32(&mdhd, 24, t.totalDuration)
+                writeU32(&mdhd, 24, effectiveTotalDur)
             }
         }
 
-        let stts = buildSttsBox(t.sampleDurations)
+        let stts = buildSttsBox(effectiveDurations)
         let ctts = buildCttsBox(t.sampleCtsOffsets)
         let stss = isVideo ? buildStssBox(t.sampleFlags) : []
         let stsc = buildStscBox(t.chunks)

@@ -244,6 +244,10 @@ class OmniDownloadManager(private val context: Context) {
                     }
                 }
 
+                if (!isValidMp4ContainerFile(tempVideoFile)) {
+                    throw IllegalStateException("Luồng video Story không hợp lệ hoặc Facebook yêu cầu đăng nhập lại qua Trình duyệt Riêng tư.")
+                }
+
                 // 2. Download DASH Audio track (82% -> 95%)
                 val audioUrl = option.audioUrl
                 var audioDownloaded = 0L
@@ -303,18 +307,18 @@ class OmniDownloadManager(private val context: Context) {
                 )
 
                 if (targetFile.exists()) targetFile.delete()
-                val muxSuccess = if (tempAudioFile.exists() && tempAudioFile.length() > 512L) {
+                val muxSuccess = if (isValidMp4ContainerFile(tempAudioFile)) {
                     val isoSuccess = runCatching {
                         muxIsoBmffFragmentedMp4(tempVideoFile, tempAudioFile, targetFile)
                     }.getOrDefault(false)
 
-                    if (isoSuccess && targetFile.exists() && targetFile.length() > tempVideoFile.length()) {
+                    if (isoSuccess && isValidMp4ContainerFile(targetFile)) {
                         true
                     } else {
                         if (targetFile.exists()) targetFile.delete()
                         runCatching {
                             muxDashVideoAndAudio(tempVideoFile, tempAudioFile, targetFile)
-                        }.getOrDefault(false)
+                        }.getOrDefault(false) && isValidMp4ContainerFile(targetFile)
                     }
                 } else {
                     false
@@ -386,6 +390,17 @@ class OmniDownloadManager(private val context: Context) {
                 when (status) {
                     DownloadManager.STATUS_SUCCESSFUL -> {
                         val targetFile = getTargetFile(mediaInfo, fileName)
+                        if (option.mediaType == MediaType.VIDEO && !isValidMp4ContainerFile(targetFile)) {
+                            runCatching { targetFile.delete() }
+                            emit(
+                                DownloadProgressState.Failed(
+                                    downloadId = downloadId,
+                                    reason = "Tệp video tải về không hợp lệ (có thể link đã hết hạn hoặc cần đăng nhập lại)."
+                                )
+                            )
+                            isFinished = true
+                            return@use
+                        }
                         val resolvedMime = when (option.mediaType) {
                             MediaType.IMAGE -> if (fileName.endsWith(".png", ignoreCase = true)) "image/png" else "image/jpeg"
                             MediaType.AUDIO -> if (fileName.endsWith(".m4a", ignoreCase = true)) "audio/mp4" else "audio/mpeg"
@@ -593,26 +608,80 @@ class OmniDownloadManager(private val context: Context) {
      * directly into a universal non-fragmented `.mp4` (`ftyp` + `moov` + `mdat`)
      * with complete `stts`, `ctts`, `stss`, `stsc`, `stsz`, `stco` sample tables.
      */
+    private fun isValidMp4ContainerFile(file: File): Boolean {
+        if (!file.exists() || file.length() < 2048L) return false
+        return runCatching {
+            val header = ByteArray(256)
+            val bytesRead = FileInputStream(file).use { it.read(header) }
+            if (bytesRead < 12) return false
+
+            val utf8Prefix = String(header, 0, minOf(bytesRead, 160), Charsets.UTF_8)
+                .trimStart()
+                .lowercase(java.util.Locale.ROOT)
+            if (utf8Prefix.startsWith("<!doctype") ||
+                utf8Prefix.startsWith("<html") ||
+                utf8Prefix.startsWith("<head") ||
+                utf8Prefix.startsWith("<?xml") ||
+                utf8Prefix.startsWith("{")
+            ) {
+                return false
+            }
+
+            val topBox = String(header, 4, 4, Charsets.US_ASCII)
+            if (topBox in setOf("ftyp", "moov", "mdat", "styp", "free", "wide", "skip")) {
+                return true
+            }
+            val rawAscii = String(header, 0, minOf(bytesRead, 32), Charsets.US_ASCII)
+            rawAscii.contains("ftyp")
+        }.getOrDefault(false)
+    }
+
+    private fun buildStandardMp4FtypBox(stsdBox: ByteArray?): ByteArray {
+        val stsdAscii = stsdBox?.let { String(it, Charsets.US_ASCII) }.orEmpty()
+        val brands = mutableListOf("isom", "iso2", "mp41", "avc1")
+        if (stsdAscii.contains("av01")) brands.add("av01")
+        if (stsdAscii.contains("hvc1") || stsdAscii.contains("hev1")) brands.add("hvc1")
+
+        val out = ByteArrayOutputStream(16 + brands.size * 4)
+        out.write("isom".toByteArray(Charsets.US_ASCII))
+        writeU32Stream(out, 0x00000200L)
+        for (brand in brands) {
+            out.write(brand.take(4).toByteArray(Charsets.US_ASCII))
+        }
+        return makeMp4Box("ftyp", out.toByteArray())
+    }
+
     private fun muxIsoBmffFragmentedMp4(videoFile: File, audioFile: File, outputFile: File): Boolean {
         val v = parseFmp4File(videoFile)
         val a = parseFmp4File(audioFile)
 
-        val ftyp = v.ftypBox ?: return false
+        if (v.ftypBox == null) return false
         val vMvhd = v.mvhdBox ?: return false
         if (v.tkhdBox == null || v.mdhdBox == null || v.hdlrBox == null || v.mediaHeaderBox == null || v.dinfBox == null || v.stsdBox == null) return false
         if (a.tkhdBox == null || a.mdhdBox == null || a.hdlrBox == null || a.mediaHeaderBox == null || a.dinfBox == null || a.stsdBox == null) return false
         if (v.chunks.isEmpty() || a.chunks.isEmpty()) return false
 
+        val standardFtyp = buildStandardMp4FtypBox(v.stsdBox)
         val mvhdScale = when {
             v.mvhdTimescale > 0L -> v.mvhdTimescale
             v.mdhdTimescale > 0L -> v.mdhdTimescale
             else -> 1000L
         }
-        val mvhdDur = if (v.mdhdTimescale > 0L) {
-            (v.totalDuration * mvhdScale) / v.mdhdTimescale
+
+        val vEffectiveTotalDur = if (v.totalDuration == 0L && v.sampleDurations.isNotEmpty()) {
+            maxOf(1L, v.mdhdTimescale / 30L) * v.sampleDurations.size.toLong()
         } else {
             v.totalDuration
         }
+        val aEffectiveTotalDur = if (a.totalDuration == 0L && a.sampleDurations.isNotEmpty()) {
+            1024L * a.sampleDurations.size.toLong()
+        } else {
+            a.totalDuration
+        }
+
+        val vScaledDur = if (v.mdhdTimescale > 0L) (vEffectiveTotalDur * mvhdScale) / v.mdhdTimescale else vEffectiveTotalDur
+        val aScaledDur = if (a.mdhdTimescale > 0L) (aEffectiveTotalDur * mvhdScale) / a.mdhdTimescale else aEffectiveTotalDur
+        val mvhdDur = maxOf(vScaledDur, aScaledDur)
 
         val mvhd = vMvhd.clone()
         val mvhdVer = mvhd[8].toInt() and 0xFF
@@ -634,7 +703,7 @@ class OmniDownloadManager(private val context: Context) {
             )
         )
 
-        val mdatDataStart = (ftyp.size + dummyMoov.size + 8).toLong()
+        val mdatDataStart = (standardFtyp.size + dummyMoov.size + 8).toLong()
         val realVOffsets = LongArray(v.chunks.size)
         var curOffset = mdatDataStart
         for (i in v.chunks.indices) {
@@ -657,7 +726,7 @@ class OmniDownloadManager(private val context: Context) {
         )
 
         FileOutputStream(outputFile).use { out ->
-            out.write(ftyp)
+            out.write(standardFtyp)
             out.write(finalMoov)
 
             val mdatHeader = ByteArray(8)
@@ -697,7 +766,8 @@ class OmniDownloadManager(private val context: Context) {
             out.flush()
         }
 
-        return outputFile.exists() && outputFile.length() > (videoFile.length() + 1024L)
+        val expectedMinBytes = standardFtyp.size.toLong() + finalMoov.size.toLong() + 8L + v.totalDataBytes + a.totalDataBytes
+        return outputFile.exists() && outputFile.length() >= expectedMinBytes && outputFile.length() > 2048L
     }
 
     private fun parseFmp4File(file: File): ParsedFmp4Track {
@@ -739,7 +809,7 @@ class OmniDownloadManager(private val context: Context) {
                             val b = ByteArray(sz.toInt())
                             raf.seek(pos)
                             raf.readFully(b)
-                            parseMoofBox(b, pos, b.size, t)
+                            parseMoofBox(b, pos, b.size, fileLen, t)
                         }
                     }
                 }
@@ -768,7 +838,14 @@ class OmniDownloadManager(private val context: Context) {
                     val ver = moov[pos + 8].toInt() and 0xFF
                     t.mdhdTimescale = if (ver == 1 && sz >= 32) readU32(moov, pos + 28) else readU32(moov, pos + 20)
                 }
-                "hdlr" -> if (t.hdlrBox == null) t.hdlrBox = moov.copyOfRange(pos, boxEnd)
+                "hdlr" -> {
+                    if (t.hdlrBox == null && sz >= 20) {
+                        val handlerType = String(moov, pos + 16, 4, Charsets.US_ASCII)
+                        if (handlerType == "vide" || handlerType == "soun") {
+                            t.hdlrBox = moov.copyOfRange(pos, boxEnd)
+                        }
+                    }
+                }
                 "vmhd", "smhd" -> t.mediaHeaderBox = moov.copyOfRange(pos, boxEnd)
                 "dinf" -> t.dinfBox = moov.copyOfRange(pos, boxEnd)
                 "stsd" -> t.stsdBox = moov.copyOfRange(pos, boxEnd)
@@ -786,7 +863,7 @@ class OmniDownloadManager(private val context: Context) {
         }
     }
 
-    private fun parseMoofBox(moof: ByteArray, moofFileOffset: Long, moofSize: Int, t: ParsedFmp4Track) {
+    private fun parseMoofBox(moof: ByteArray, moofFileOffset: Long, moofSize: Int, fileLen: Long, t: ParsedFmp4Track) {
         var pos = 8
         while (pos + 8 <= moofSize) {
             val sz = readU32(moof, pos).toInt()
@@ -796,6 +873,7 @@ class OmniDownloadManager(private val context: Context) {
                 var c = pos + 8
                 val trafEnd = pos + sz
                 var baseDataOffset = moofFileOffset
+                var implicitDataOff = moofSize + 8
                 var defDur = t.defaultSampleDuration
                 var defSize = t.defaultSampleSize
                 var defFlags = t.defaultSampleFlags
@@ -818,35 +896,49 @@ class OmniDownloadManager(private val context: Context) {
                     } else if (sType == "trun") {
                         val sc = readU32(moof, c + 12).toInt()
                         var p = c + 16
-                        var dataOff = moofSize + 8
-                        if ((flags and 0x01) != 0) { dataOff = readI32(moof, p); p += 4 }
+                        val hasExplicitDataOffset = (flags and 0x01) != 0
+                        val dataOff = if (hasExplicitDataOffset) readI32(moof, p).also { p += 4 } else implicitDataOff
                         var firstFlags = defFlags
                         if ((flags and 0x04) != 0) { firstFlags = readU32(moof, p); p += 4 }
 
+                        val runDurations = ArrayList<Long>(sc)
+                        val runSizes = ArrayList<Long>(sc)
+                        val runFlags = ArrayList<Long>(sc)
+                        val runCts = ArrayList<Int>(sc)
+                        var runDurationSum = 0L
                         var chunkBytes = 0
+
                         for (i in 0 until sc) {
                             val dur = if ((flags and 0x100) != 0) readU32(moof, p).also { p += 4 } else defDur
                             val smpSz = if ((flags and 0x200) != 0) readU32(moof, p).also { p += 4 } else defSize
                             val smpFl = if ((flags and 0x400) != 0) readU32(moof, p).also { p += 4 } else if (i == 0) firstFlags else defFlags
                             val cts = if ((flags and 0x800) != 0) readI32(moof, p).also { p += 4 } else 0
 
-                            t.sampleDurations.add(dur)
-                            t.sampleSizes.add(smpSz)
-                            t.sampleFlags.add(smpFl)
-                            t.sampleCtsOffsets.add(cts)
-                            t.totalDuration += dur
+                            runDurations.add(dur)
+                            runSizes.add(smpSz)
+                            runFlags.add(smpFl)
+                            runCts.add(cts)
+                            runDurationSum += dur
                             chunkBytes += smpSz.toInt()
                         }
-                        if (sc > 0 && chunkBytes > 0) {
+
+                        val chunkSourceOffset = baseDataOffset + dataOff.toLong()
+                        if (sc > 0 && chunkBytes > 0 && chunkSourceOffset >= 0L && chunkSourceOffset + chunkBytes.toLong() <= fileLen) {
+                            t.sampleDurations.addAll(runDurations)
+                            t.sampleSizes.addAll(runSizes)
+                            t.sampleFlags.addAll(runFlags)
+                            t.sampleCtsOffsets.addAll(runCts)
+                            t.totalDuration += runDurationSum
                             t.chunks.add(
                                 Fmp4ChunkRun(
-                                    sourceOffset = baseDataOffset + dataOff.toLong(),
+                                    sourceOffset = chunkSourceOffset,
                                     byteLength = chunkBytes,
                                     sampleCount = sc
                                 )
                             )
                             t.totalDataBytes += chunkBytes.toLong()
                         }
+                        implicitDataOff = if (hasExplicitDataOffset) dataOff + chunkBytes else implicitDataOff + chunkBytes
                     }
                     c += sSz
                 }
@@ -862,12 +954,19 @@ class OmniDownloadManager(private val context: Context) {
         chunkOffsets: LongArray,
         isVideo: Boolean
     ): ByteArray {
+        val (effectiveDurations, effectiveTotalDur) = if (t.totalDuration == 0L && t.sampleDurations.isNotEmpty()) {
+            val fallbackPerSample = if (isVideo) maxOf(1L, t.mdhdTimescale / 30L) else 1024L
+            List(t.sampleDurations.size) { fallbackPerSample } to (fallbackPerSample * t.sampleDurations.size.toLong())
+        } else {
+            t.sampleDurations to t.totalDuration
+        }
+
         val tkhd = t.tkhdBox!!.clone()
         val tkhdVer = tkhd[8].toInt() and 0xFF
         tkhd[9] = 0
         tkhd[10] = 0
         tkhd[11] = 3 // track_enabled | track_in_movie
-        val scaledDur = if (t.mdhdTimescale > 0L) (t.totalDuration * mvhdTimescale) / t.mdhdTimescale else t.totalDuration
+        val scaledDur = if (t.mdhdTimescale > 0L) (effectiveTotalDur * mvhdTimescale) / t.mdhdTimescale else effectiveTotalDur
         if (tkhdVer == 1 && tkhd.size >= 44) {
             writeU32(tkhd, 28, trackId)
             writeU64(tkhd, 36, scaledDur)
@@ -879,12 +978,12 @@ class OmniDownloadManager(private val context: Context) {
         val mdhd = t.mdhdBox!!.clone()
         val mdhdVer = mdhd[8].toInt() and 0xFF
         if (mdhdVer == 1 && mdhd.size >= 40) {
-            writeU64(mdhd, 32, t.totalDuration)
+            writeU64(mdhd, 32, effectiveTotalDur)
         } else if (mdhd.size >= 28) {
-            writeU32(mdhd, 24, t.totalDuration)
+            writeU32(mdhd, 24, effectiveTotalDur)
         }
 
-        val stts = buildSttsBox(t.sampleDurations)
+        val stts = buildSttsBox(effectiveDurations)
         val ctts = buildCttsBox(t.sampleCtsOffsets)
         val stss = if (isVideo) buildStssBox(t.sampleFlags) else ByteArray(0)
         val stsc = buildStscBox(t.chunks)

@@ -113,8 +113,30 @@ final class PrivateBrowserViewModel: NSObject, ObservableObject {
         return imageSuffixes.contains(where: { pathPart.hasSuffix($0) })
     }
 
+    private func normalizeSniffedMediaUrl(_ rawUrl: String) -> String {
+        var cleaned = rawUrl
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"\/"#, with: "/")
+            .replacingOccurrences(of: #"\u0025"#, with: "%")
+            .replacingOccurrences(of: #"\u0026"#, with: "&")
+            .replacingOccurrences(of: "&amp;", with: "&")
+        let lower = cleaned.lowercased()
+        if lower.contains("fbcdn.net") || lower.contains("cdninstagram.com") {
+            if let regex = try? NSRegularExpression(pattern: #"([?&])(?:byte(?:start|end)=\d+&?)+"#, options: [.caseInsensitive]) {
+                let nsRange = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+                cleaned = regex.stringByReplacingMatches(in: cleaned, options: [], range: nsRange, withTemplate: "$1")
+            }
+            cleaned = cleaned.replacingOccurrences(of: "?&", with: "?")
+            while cleaned.hasSuffix("?") || cleaned.hasSuffix("&") {
+                cleaned.removeLast()
+            }
+        }
+        return cleaned
+    }
+
     func recordSniffedUrl(_ candidate: String) {
-        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawLower = candidate.lowercased()
+        let trimmed = normalizeSniffedMediaUrl(candidate)
         guard trimmed.hasPrefix("http"),
               !trimmed.hasPrefix("blob:") else { return }
         let lower = trimmed.lowercased()
@@ -131,6 +153,7 @@ final class PrivateBrowserViewModel: NSObject, ObservableObject {
             || lower.contains(".mp4")
             || lower.contains(".m4a")
             || lower.contains("bytestart=")
+            || rawLower.contains("bytestart=")
             || lower.contains("mime_type=video")
             || lower.contains("video.twimg.com")
             || lower.contains("/video/tos/")

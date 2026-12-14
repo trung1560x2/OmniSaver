@@ -307,6 +307,14 @@ final class OmniDownloadManager: ObservableObject {
                 }
             }
 
+            if !isValidMp4ContainerFile(at: tempVideo) {
+                throw NSError(
+                    domain: "OmniDownloadManager",
+                    code: -6,
+                    userInfo: [NSLocalizedDescriptionKey: "Luồng video Story không hợp lệ hoặc cần đăng nhập lại qua Trình duyệt Riêng tư."]
+                )
+            }
+
             // 2. Download Audio stream (72% -> 90% of span)
             statusMessage = "\(statusPrefix)Đang tải luồng âm thanh gốc M4A..."
             progress = min(0.99, progressStart + 0.73 * progressSpan)
@@ -325,7 +333,7 @@ final class OmniDownloadManager: ObservableObject {
                             self.progress = min(0.99, progressStart + localProgress * progressSpan)
                         }
                     }
-                    audioDownloadedOk = fm.fileExists(atPath: tempAudio.path) && fileSize(at: tempAudio) > 512
+                    audioDownloadedOk = fm.fileExists(atPath: tempAudio.path) && isValidMp4ContainerFile(at: tempAudio)
                 } catch {
                     audioDownloadedOk = false
                 }
@@ -373,6 +381,15 @@ final class OmniDownloadManager: ObservableObject {
 
             try? fm.removeItem(at: finalFile)
             try fm.moveItem(at: tempSingle, to: finalFile)
+
+            if option.mediaType == .video && !isValidMp4ContainerFile(at: finalFile) {
+                try? fm.removeItem(at: finalFile)
+                throw NSError(
+                    domain: "OmniDownloadManager",
+                    code: -6,
+                    userInfo: [NSLocalizedDescriptionKey: "Tệp video tải về không hợp lệ hoặc cần đăng nhập lại qua Trình duyệt Riêng tư."]
+                )
+            }
 
             if option.mediaType == .image {
                 let data = try Data(contentsOf: finalFile)
@@ -683,6 +700,37 @@ final class OmniDownloadManager: ObservableObject {
         } catch {
             return false
         }
+    }
+
+    private func isValidMp4ContainerFile(at url: URL) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path),
+              fileSize(at: url) >= 2048,
+              let handle = try? FileHandle(forReadingFrom: url) else {
+            return false
+        }
+        defer { try? handle.close() }
+        guard let headerData = try? handle.read(upToCount: 256), headerData.count >= 12 else {
+            return false
+        }
+        let prefixLower = String(decoding: headerData, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if prefixLower.hasPrefix("<!doctype") ||
+            prefixLower.hasPrefix("<html") ||
+            prefixLower.hasPrefix("<head") ||
+            prefixLower.hasPrefix("<?xml") ||
+            prefixLower.hasPrefix("{") {
+            return false
+        }
+        let bytes = [UInt8](headerData)
+        let boxType = String(bytes: bytes[4..<8], encoding: .ascii) ?? ""
+        let validBoxTypes: Set<String> = ["ftyp", "moov", "mdat", "styp", "free", "wide", "skip"]
+        if validBoxTypes.contains(boxType) {
+            return true
+        }
+        let first32 = String(bytes: bytes.prefix(32), encoding: .isoLatin1) ?? ""
+        return first32.contains("ftyp")
     }
 
     private func fileSize(at url: URL) -> Int64 {

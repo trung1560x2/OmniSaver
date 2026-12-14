@@ -194,20 +194,37 @@ final class MultiPlatformExtractor {
                     )
                     return
                 }
-                let resolvedScore = max(defaultScore, efgMeta.resolutionScore)
+                let isVp9Candidate = efgMeta.codecTag == "vp9" || defaultLabel.contains("(VP9)")
+                let isAv1Candidate = efgMeta.codecTag == "av1" || defaultLabel.contains("(AV1)")
+                let isIncompatibleCodec = efgMeta.isVp9OrAv1 || isVp9Candidate || isAv1Candidate
+
+                let resolvedScore: Int
                 let resolvedLabel: String
-                if resolvedScore >= 1080 {
-                    resolvedLabel = (defaultScore >= efgMeta.resolutionScore && defaultScore >= 1080)
-                        ? defaultLabel
-                        : (efgMeta.qualityLabel ?? "Full HD 1080p (MP4)")
-                } else if resolvedScore >= 720 {
-                    resolvedLabel = (defaultScore >= efgMeta.resolutionScore && defaultScore >= 720)
-                        ? defaultLabel
-                        : (efgMeta.qualityLabel ?? "HD 720p (MP4)")
-                } else if defaultScore > efgMeta.resolutionScore {
-                    resolvedLabel = defaultLabel
+                if isIncompatibleCodec {
+                    let codecCap = isVp9Candidate ? 320 : 420
+                    resolvedScore = min(defaultScore, codecCap)
+                    if defaultLabel.contains("(VP9)") || defaultLabel.contains("(AV1)") {
+                        resolvedLabel = defaultLabel
+                    } else {
+                        let suffix = isVp9Candidate ? " (VP9)" : " (AV1)"
+                        let base = (efgMeta.qualityLabel ?? defaultLabel).replacingOccurrences(of: " (MP4)", with: "")
+                        resolvedLabel = base.hasSuffix(suffix) ? base : base + suffix
+                    }
                 } else {
-                    resolvedLabel = efgMeta.qualityLabel ?? defaultLabel
+                    resolvedScore = max(defaultScore, efgMeta.resolutionScore)
+                    if resolvedScore >= 1080 {
+                        resolvedLabel = (defaultScore >= efgMeta.resolutionScore && defaultScore >= 1080)
+                            ? defaultLabel
+                            : (efgMeta.qualityLabel ?? "Full HD 1080p (MP4)")
+                    } else if resolvedScore >= 720 {
+                        resolvedLabel = (defaultScore >= efgMeta.resolutionScore && defaultScore >= 720)
+                            ? defaultLabel
+                            : (efgMeta.qualityLabel ?? "HD 720p (MP4)")
+                    } else if defaultScore > efgMeta.resolutionScore {
+                        resolvedLabel = defaultLabel
+                    } else {
+                        resolvedLabel = efgMeta.qualityLabel ?? defaultLabel
+                    }
                 }
                 candidates.append(
                     ScoredStreamCandidate(
@@ -652,24 +669,32 @@ final class MultiPlatformExtractor {
             case .image:
                 tierKey = (groupKey == "main") ? "cover" : "image"
             case .video:
+                let baseTier: String
                 if lowerLabel.contains("2160") || lowerLabel.contains("4k") {
-                    tierKey = "2160p"
+                    baseTier = "2160p"
                 } else if lowerLabel.contains("1440") || lowerLabel.contains("2k") {
-                    tierKey = "1440p"
+                    baseTier = "1440p"
                 } else if lowerLabel.contains("1080") || lowerLabel.contains("full hd") {
-                    tierKey = "1080p"
+                    baseTier = "1080p"
                 } else if lowerLabel.contains("720") || lowerLabel.contains("hd") {
-                    tierKey = "720p"
+                    baseTier = "720p"
                 } else if lowerLabel.contains("540") {
-                    tierKey = "540p"
+                    baseTier = "540p"
                 } else if lowerLabel.contains("480") {
-                    tierKey = "480p"
+                    baseTier = "480p"
                 } else if lowerLabel.contains("360") || lowerLabel.contains("sd") {
-                    tierKey = "360p"
+                    baseTier = "360p"
                 } else if lowerLabel.contains("240") {
-                    tierKey = "240p"
+                    baseTier = "240p"
                 } else {
-                    tierKey = lowerLabel
+                    baseTier = lowerLabel
+                }
+                if lowerLabel.contains("vp9") {
+                    tierKey = "\(baseTier)_vp9"
+                } else if lowerLabel.contains("av1") {
+                    tierKey = "\(baseTier)_av1"
+                } else {
+                    tierKey = baseTier
                 }
             }
 
@@ -1561,6 +1586,24 @@ final class MultiPlatformExtractor {
         let qualityLabel: String?
         let resolutionScore: Int
         let isAudioOnly: Bool
+        let codecTag: String
+        let isVp9OrAv1: Bool
+
+        init(
+            videoId: String?,
+            qualityLabel: String?,
+            resolutionScore: Int,
+            isAudioOnly: Bool,
+            codecTag: String = "",
+            isVp9OrAv1: Bool = false
+        ) {
+            self.videoId = videoId
+            self.qualityLabel = qualityLabel
+            self.resolutionScore = resolutionScore
+            self.isAudioOnly = isAudioOnly
+            self.codecTag = codecTag
+            self.isVp9OrAv1 = isVp9OrAv1
+        }
     }
 
     private struct ScoredStreamCandidate {
@@ -1639,6 +1682,20 @@ final class MultiPlatformExtractor {
             return FacebookEfgMeta(videoId: videoId, qualityLabel: "Âm thanh gốc (M4A)", resolutionScore: 100, isAudioOnly: true)
         }
 
+        let codecTag: String
+        if vencodeTag.contains("vp9") || vencodeTag.contains("vp09") {
+            codecTag = "vp9"
+        } else if vencodeTag.contains("av1") || vencodeTag.contains("av01") {
+            codecTag = "av1"
+        } else if vencodeTag.contains("hevc") || vencodeTag.contains("hvc1") || vencodeTag.contains("hev1") || vencodeTag.contains("h265") {
+            codecTag = "hevc"
+        } else if vencodeTag.contains("h264") || vencodeTag.contains("avc") || vencodeTag.contains("progressive") || vencodeTag.contains("sve_hd") || vencodeTag.contains("sve_sd") {
+            codecTag = "avc1"
+        } else {
+            codecTag = ""
+        }
+        let isVp9OrAv1 = (codecTag == "vp9" || codecTag == "av1")
+
         let isExplicitHd = vencodeTag.hasSuffix(".hd") ||
             vencodeTag.contains("_hd") ||
             vencodeTag.contains("sve_hd") ||
@@ -1689,11 +1746,30 @@ final class MultiPlatformExtractor {
             labelAndScore = (nil, 0)
         }
 
+        let finalLabel: String?
+        let finalScore: Int
+        if isVp9OrAv1 {
+            let suffix = codecTag == "vp9" ? " (VP9)" : " (AV1)"
+            if let lbl = labelAndScore.0 {
+                let base = lbl.replacingOccurrences(of: " (MP4)", with: "")
+                finalLabel = base + suffix
+            } else {
+                finalLabel = nil
+            }
+            let cap = codecTag == "vp9" ? 320 : 420
+            finalScore = labelAndScore.1 > 0 ? min(labelAndScore.1, cap) : 0
+        } else {
+            finalLabel = labelAndScore.0
+            finalScore = labelAndScore.1
+        }
+
         return FacebookEfgMeta(
             videoId: videoId,
-            qualityLabel: labelAndScore.0,
-            resolutionScore: labelAndScore.1,
-            isAudioOnly: false
+            qualityLabel: finalLabel,
+            resolutionScore: finalScore,
+            isAudioOnly: false,
+            codecTag: codecTag,
+            isVp9OrAv1: isVp9OrAv1
         )
     }
 
@@ -1707,11 +1783,21 @@ final class MultiPlatformExtractor {
             return false
         }
         if decodedJsonStr.contains("progressive") { return false }
-        if decodedJsonStr.contains("audio") || decodedJsonStr.contains("heaac") { return false }
+        if decodedJsonStr.contains("audio") ||
+            decodedJsonStr.contains("heaac") ||
+            decodedJsonStr.contains("opus") ||
+            decodedJsonStr.contains("mp4a") {
+            return false
+        }
         return decodedJsonStr.contains("\"dash_") ||
             decodedJsonStr.contains("dash_r2") ||
             decodedJsonStr.contains("dash_vp9") ||
-            decodedJsonStr.contains("dash_h264")
+            decodedJsonStr.contains("dash_h264") ||
+            decodedJsonStr.contains("dash_av1") ||
+            decodedJsonStr.contains("dash_hevc") ||
+            decodedJsonStr.contains("dash_hvc1") ||
+            decodedJsonStr.contains("sve_dash") ||
+            decodedJsonStr.contains("xpv_dash")
     }
 
     private func extractFacebookVideoIdFromText(_ text: String) -> String? {
@@ -1893,7 +1979,7 @@ final class MultiPlatformExtractor {
             ) != nil
 
             if isHdMeta {
-                register(url, "HD 720p / 1080p Gốc (MP4)", 1050, isTargetSlice, nil)
+                register(url, "HD 720p / 1080p Gốc (MP4)", 1120, isTargetSlice, nil)
             } else if isSdMeta {
                 register(url, "SD 360p (MP4)", 380, isTargetSlice, nil)
             } else {
@@ -1910,7 +1996,7 @@ final class MultiPlatformExtractor {
         ]
         for pattern in classicHdPatterns {
             for m in regexMatches(pattern: pattern, in: region) {
-                register(m.group(1), "HD 720p / 1080p Gốc (MP4)", 1040, isTargetSlice, nil)
+                register(m.group(1), "HD 720p / 1080p Gốc (MP4)", 1110, isTargetSlice, nil)
             }
         }
 
@@ -1939,7 +2025,55 @@ final class MultiPlatformExtractor {
         ).map { $0.fullMatch }
         let mpdBlocks = mpdMatches.isEmpty ? [xmlReady] : mpdMatches
 
-        let repPattern = #"<Representation\b([^>]*)>[\s\S]*?<BaseURL>\s*(https?:[^<\s"']+)\s*</BaseURL>"#
+        let adaptPattern = #"<AdaptationSet\b([^>]*)>([\s\S]*?)</AdaptationSet>"#
+        let repPattern = #"<Representation\b([^>]*)>((?:(?!</Representation>)[\s\S])*?)</Representation>"#
+        let baseUrlPattern = #"<BaseURL>\s*(https?:[^<\s"']+)\s*</BaseURL>"#
+
+        func scoreDashVideoCandidate(res: Int, lowerCombined: String, efg: FacebookEfgMeta) -> (label: String, score: Int) {
+            let isVp9 = lowerCombined.contains("vp09") || lowerCombined.contains("vp9") || efg.codecTag == "vp9"
+            let isAv1 = lowerCombined.contains("av01") || lowerCombined.contains("av1") || efg.codecTag == "av1"
+            let isUniversalAvcOrHevc = !isVp9 && !isAv1 && (
+                lowerCombined.contains("avc1") ||
+                lowerCombined.contains("hvc1") ||
+                lowerCombined.contains("hev1") ||
+                efg.codecTag == "avc1" ||
+                efg.codecTag == "hevc"
+            )
+            let codecBonus = isUniversalAvcOrHevc ? 70 : 0
+
+            let baseLabel: String
+            let baseScore: Int
+            if res >= 1080 {
+                baseLabel = "Full HD 1080p"
+                baseScore = 1150 + codecBonus
+            } else if res >= 720 {
+                baseLabel = "HD 720p"
+                baseScore = 950 + codecBonus
+            } else if res >= 540 {
+                baseLabel = "qHD 540p"
+                baseScore = 540 + codecBonus
+            } else if res >= 480 {
+                baseLabel = "SD 480p"
+                baseScore = 480 + codecBonus
+            } else if res > 0 {
+                baseLabel = "SD \(res)p"
+                baseScore = res + codecBonus
+            } else if lowerCombined.contains("fbqualityclass=\"hd\"") {
+                baseLabel = "Full HD 1080p/720p"
+                baseScore = 980 + codecBonus
+            } else {
+                baseLabel = "SD Video"
+                baseScore = 360
+            }
+
+            if isVp9 {
+                return ("\(baseLabel) (VP9)", min(max(res, 240), 320))
+            } else if isAv1 {
+                return ("\(baseLabel) (AV1)", min(max(res, 240), 420))
+            } else {
+                return ("\(baseLabel) (MP4)", baseScore)
+            }
+        }
 
         var bestDashAudioUrl: String?
         var audioByVideoId: [String: String] = [:]
@@ -1966,26 +2100,45 @@ final class MultiPlatformExtractor {
         }
 
         for mpdBlock in mpdBlocks {
-            let repMatches = regexMatches(
-                pattern: repPattern,
+            let adaptMatches = regexMatches(
+                pattern: adaptPattern,
                 in: mpdBlock,
                 options: [.caseInsensitive]
             )
-            if repMatches.isEmpty { continue }
+            let adaptationSets: [(attrs: String, body: String)] = adaptMatches.isEmpty
+                ? [("", mpdBlock)]
+                : adaptMatches.map { ($0.group(1) ?? "", $0.group(2) ?? "") }
+
+            var parsedReps: [(adaptAttrs: String, repAttrs: String, baseUrl: String)] = []
+            for (adaptAttrs, adaptBody) in adaptationSets {
+                let repMatches = regexMatches(
+                    pattern: repPattern,
+                    in: adaptBody,
+                    options: [.caseInsensitive]
+                )
+                for rm in repMatches {
+                    let repAttrs = rm.group(1) ?? ""
+                    let repBody = rm.group(2) ?? ""
+                    if let baseUrl = firstRegexMatch(pattern: baseUrlPattern, in: repBody, options: [.caseInsensitive])?.group(1) {
+                        parsedReps.append((adaptAttrs: adaptAttrs, repAttrs: repAttrs, baseUrl: baseUrl))
+                    }
+                }
+            }
+            if parsedReps.isEmpty { continue }
 
             // First pass per MPD: find the highest-bitrate DASH Audio track (`audio/mp4` / `mp4a`) for THIS video
             var mpdAudioUrl: String?
             var mpdAudioBandwidth: Int64 = -1
 
-            for rm in repMatches {
-                let attrs = rm.group(1) ?? ""
-                let rawBaseUrl = rm.group(2) ?? ""
-                let cleanedUrl = sanitizeCandidateUrl(rawBaseUrl)
+            for rep in parsedReps {
+                let cleanedUrl = sanitizeCandidateUrl(rep.baseUrl)
                 let efg = inspectFacebookStreamUrl(cleanedUrl)
-                let lowerAttrs = attrs.lowercased()
-                let isAudio = efg.isAudioOnly || lowerAttrs.contains("audio") || lowerAttrs.contains("mp4a")
+                let combinedAttrs = rep.adaptAttrs + " " + rep.repAttrs
+                let lowerCombined = combinedAttrs.lowercased()
+                let isAudio = efg.isAudioOnly || lowerCombined.contains("audio") || lowerCombined.contains("mp4a")
                 if isAudio {
-                    let bwStr = firstRegexMatch(pattern: #"bandwidth\s*=\s*"(\d+)""#, in: attrs)?.group(1)
+                    let bwStr = firstRegexMatch(pattern: #"bandwidth\s*=\s*"(\d+)""#, in: rep.repAttrs)?.group(1)
+                        ?? firstRegexMatch(pattern: #"bandwidth\s*=\s*"(\d+)""#, in: rep.adaptAttrs)?.group(1)
                     let bw = Int64(bwStr ?? "") ?? 64_000
                     if bw > mpdAudioBandwidth {
                         mpdAudioBandwidth = bw
@@ -2002,56 +2155,38 @@ final class MultiPlatformExtractor {
             }
 
             // Second pass per MPD: register DASH Video `<Representation>` tracks paired with `audioByVideoId` / `mpdAudioUrl`
-            for rm in repMatches {
-                let attrs = rm.group(1) ?? ""
-                let rawBaseUrl = rm.group(2) ?? ""
-                let cleanedUrl = sanitizeCandidateUrl(rawBaseUrl)
+            for rep in parsedReps {
+                let cleanedUrl = sanitizeCandidateUrl(rep.baseUrl)
                 let efg = inspectFacebookStreamUrl(cleanedUrl)
-                let lowerAttrs = attrs.lowercased()
-                let isAudio = efg.isAudioOnly || lowerAttrs.contains("audio") || lowerAttrs.contains("mp4a")
+                let combinedAttrs = rep.adaptAttrs + " " + rep.repAttrs
+                let lowerCombined = combinedAttrs.lowercased()
+                let isAudio = efg.isAudioOnly || lowerCombined.contains("audio") || lowerCombined.contains("mp4a")
                 if isAudio { continue }
 
                 let fbQualityLabel = firstRegexMatch(
                     pattern: #"FBQualityLabel\s*=\s*"([^"]+)""#,
-                    in: attrs,
+                    in: combinedAttrs,
                     options: [.caseInsensitive]
                 )?.group(1) ?? ""
                 let labelRes = Int(firstRegexMatch(pattern: #"(\d{3,4})"#, in: fbQualityLabel)?.group(1) ?? "")
-                let width = Int(firstRegexMatch(pattern: #"\bwidth\s*=\s*"(\d+)""#, in: attrs)?.group(1) ?? "") ?? 0
-                let height = Int(firstRegexMatch(pattern: #"\bheight\s*=\s*"(\d+)""#, in: attrs)?.group(1) ?? "") ?? 0
+                let width = Int(firstRegexMatch(pattern: #"\bwidth\s*=\s*"(\d+)""#, in: rep.repAttrs)?.group(1)
+                    ?? firstRegexMatch(pattern: #"\bwidth\s*=\s*"(\d+)""#, in: rep.adaptAttrs)?.group(1) ?? "") ?? 0
+                let height = Int(firstRegexMatch(pattern: #"\bheight\s*=\s*"(\d+)""#, in: rep.repAttrs)?.group(1)
+                    ?? firstRegexMatch(pattern: #"\bheight\s*=\s*"(\d+)""#, in: rep.adaptAttrs)?.group(1) ?? "") ?? 0
                 let shortSide = (width > 0 && height > 0) ? min(width, height) : max(width, height)
 
-                let isAvcOrHevc = lowerAttrs.contains("avc1") || lowerAttrs.contains("hvc1") || lowerAttrs.contains("hev1")
-                let codecBonus = isAvcOrHevc ? 30 : 0
-
-                let res = labelRes ?? (efg.resolutionScore > 0 ? efg.resolutionScore : shortSide)
-                let dashLabel: String
-                let dashScore: Int
-                if res >= 1080 {
-                    dashLabel = "Full HD 1080p (MP4)"
-                    dashScore = 1150 + codecBonus
-                } else if res >= 720 {
-                    dashLabel = "HD 720p (MP4)"
-                    dashScore = 950 + codecBonus
-                } else if res >= 540 {
-                    dashLabel = "qHD 540p (MP4)"
-                    dashScore = 540 + codecBonus
-                } else if res >= 480 {
-                    dashLabel = "SD 480p (MP4)"
-                    dashScore = 480 + codecBonus
-                } else if res > 0 {
-                    dashLabel = "SD \(res)p (MP4)"
-                    dashScore = res + codecBonus
-                } else if lowerAttrs.contains("fbqualityclass=\"hd\"") {
-                    dashLabel = "Full HD 1080p/720p (MP4)"
-                    dashScore = 980 + codecBonus
+                let isVp9OrAv1 = lowerCombined.contains("vp09") || lowerCombined.contains("vp9") ||
+                    lowerCombined.contains("av01") || lowerCombined.contains("av1") || efg.isVp9OrAv1
+                let res: Int
+                if isVp9OrAv1 {
+                    res = labelRes ?? (shortSide > 0 ? shortSide : efg.resolutionScore)
                 } else {
-                    dashLabel = "SD Video (MP4)"
-                    dashScore = 360
+                    res = labelRes ?? (efg.resolutionScore > 0 ? efg.resolutionScore : shortSide)
                 }
 
+                let scored = scoreDashVideoCandidate(res: res, lowerCombined: lowerCombined, efg: efg)
                 let pairedAudio = (efg.videoId.flatMap { audioByVideoId[$0] }) ?? mpdAudioUrl ?? bestDashAudioUrl
-                register(cleanedUrl, dashLabel, dashScore, isTargetSlice, pairedAudio)
+                register(cleanedUrl, scored.label, scored.score, isTargetSlice, pairedAudio)
             }
         }
 
@@ -2070,14 +2205,15 @@ final class MultiPlatformExtractor {
             let width = Int(firstRegexMatch(pattern: #""width"\s*:\s*(\d+)"#, in: ctx)?.group(1) ?? "") ?? 0
             let height = Int(firstRegexMatch(pattern: #""height"\s*:\s*(\d+)"#, in: ctx)?.group(1) ?? "") ?? 0
             let shortSide = (width > 0 && height > 0) ? min(width, height) : max(width, height)
-            let isAvc1 = lowerCtx.contains("avc1")
-            let codecBonus = isAvc1 ? 30 : 0
-            let res = efg.resolutionScore > 0 ? efg.resolutionScore : shortSide
+            let isVp9OrAv1 = lowerCtx.contains("vp09") || lowerCtx.contains("vp9") ||
+                lowerCtx.contains("av01") || lowerCtx.contains("av1") || efg.isVp9OrAv1
+            let res = isVp9OrAv1
+                ? (shortSide > 0 ? shortSide : efg.resolutionScore)
+                : (efg.resolutionScore > 0 ? efg.resolutionScore : shortSide)
             if res >= 720 {
-                let label = res >= 1080 ? "Full HD 1080p (MP4)" : "HD 720p (MP4)"
-                let score = (res >= 1080 ? 1150 : 950) + codecBonus
+                let scored = scoreDashVideoCandidate(res: res, lowerCombined: lowerCtx, efg: efg)
                 let pairedAudio = (efg.videoId.flatMap { audioByVideoId[$0] }) ?? bestDashAudioUrl
-                register(cleanedUrl, label, score, isTargetSlice, pairedAudio)
+                register(cleanedUrl, scored.label, scored.score, isTargetSlice, pairedAudio)
             }
         }
     }
@@ -2158,24 +2294,41 @@ final class MultiPlatformExtractor {
             }
 
             let bonus = (isTargetSlice || (targetVideoId != nil && efgMeta.videoId == targetVideoId)) ? 250 : 0
-            let bestScore = max(defaultScore, efgMeta.resolutionScore)
-            let effectiveScore = bestScore + bonus
-            let effectiveLabel: String
-            if bestScore >= 1080 {
-                effectiveLabel = (defaultScore >= efgMeta.resolutionScore && defaultScore >= 1080)
-                    ? defaultLabel
-                    : (efgMeta.qualityLabel ?? "Full HD 1080p (MP4)")
-            } else if bestScore >= 720 {
-                effectiveLabel = (defaultScore >= efgMeta.resolutionScore && defaultScore >= 720)
-                    ? defaultLabel
-                    : (efgMeta.qualityLabel ?? "HD 720p (MP4)")
-            } else if defaultScore > efgMeta.resolutionScore {
-                effectiveLabel = defaultLabel
-            } else {
-                effectiveLabel = efgMeta.qualityLabel ?? defaultLabel
-            }
+            let isVp9Candidate = efgMeta.codecTag == "vp9" || defaultLabel.contains("(VP9)")
+            let isAv1Candidate = efgMeta.codecTag == "av1" || defaultLabel.contains("(AV1)")
+            let isIncompatibleCodec = efgMeta.isVp9OrAv1 || isVp9Candidate || isAv1Candidate
 
-            let resolvedPairedAudio = pairedAudioUrl ?? (efgMeta.videoId.flatMap { globalAudioByVideoId[$0] })
+            let bestScore: Int
+            let effectiveLabel: String
+            if isIncompatibleCodec {
+                let codecCap = isVp9Candidate ? 320 : 420
+                bestScore = min(defaultScore, codecCap)
+                if defaultLabel.contains("(VP9)") || defaultLabel.contains("(AV1)") {
+                    effectiveLabel = defaultLabel
+                } else {
+                    let suffix = isVp9Candidate ? " (VP9)" : " (AV1)"
+                    let base = (efgMeta.qualityLabel ?? defaultLabel).replacingOccurrences(of: " (MP4)", with: "")
+                    effectiveLabel = base.hasSuffix(suffix) ? base : base + suffix
+                }
+            } else {
+                bestScore = max(defaultScore, efgMeta.resolutionScore)
+                if bestScore >= 1080 {
+                    effectiveLabel = (defaultScore >= efgMeta.resolutionScore && defaultScore >= 1080)
+                        ? defaultLabel
+                        : (efgMeta.qualityLabel ?? "Full HD 1080p (MP4)")
+                } else if bestScore >= 720 {
+                    effectiveLabel = (defaultScore >= efgMeta.resolutionScore && defaultScore >= 720)
+                        ? defaultLabel
+                        : (efgMeta.qualityLabel ?? "HD 720p (MP4)")
+                } else if defaultScore > efgMeta.resolutionScore {
+                    effectiveLabel = defaultLabel
+                } else {
+                    effectiveLabel = efgMeta.qualityLabel ?? defaultLabel
+                }
+            }
+            let effectiveScore = bestScore + bonus
+
+            let resolvedPairedAudio = pairedAudioUrl ?? (isFacebookDashVideoOnlyUrl(cleaned) ? efgMeta.videoId.flatMap { globalAudioByVideoId[$0] } : nil)
             return ScoredStreamCandidate(
                 url: cleaned,
                 label: effectiveLabel,
@@ -2190,7 +2343,7 @@ final class MultiPlatformExtractor {
         func mergeCandidateIntoList(_ cand: ScoredStreamCandidate, list: inout [ScoredStreamCandidate]) {
             if let existingIdx = list.firstIndex(where: { $0.url == cand.url }) {
                 let existing = list[existingIdx]
-                let newAudio = existing.audioUrl ?? cand.audioUrl ?? (existing.videoId.flatMap { globalAudioByVideoId[$0] })
+                let newAudio = existing.audioUrl ?? cand.audioUrl ?? (isFacebookDashVideoOnlyUrl(existing.url) ? existing.videoId.flatMap { globalAudioByVideoId[$0] } : nil)
                 let newVideoId = existing.videoId ?? cand.videoId
                 let newScore = max(existing.score, cand.score)
                 let newLabel = cand.score > existing.score ? cand.label : existing.label
@@ -2634,10 +2787,8 @@ final class MultiPlatformExtractor {
                 if cand.mediaType == .video {
                     if let directAudio = cand.audioUrl {
                         resolvedAudio = directAudio
-                    } else if let vid = cand.videoId, let byVid = globalAudioByVideoId[vid] {
-                        resolvedAudio = byVid
                     } else if isFacebookDashVideoOnlyUrl(cand.url) {
-                        resolvedAudio = targetGroupAudioUrl
+                        resolvedAudio = (cand.videoId.flatMap { globalAudioByVideoId[$0] }) ?? targetGroupAudioUrl
                     } else {
                         resolvedAudio = nil
                     }
@@ -2687,10 +2838,8 @@ final class MultiPlatformExtractor {
                         if bestCand.mediaType == .video {
                             if let directAudio = bestCand.audioUrl {
                                 resolvedAudio = directAudio
-                            } else if let vid = bestCand.videoId, let byVid = globalAudioByVideoId[vid] {
-                                resolvedAudio = byVid
                             } else if isFacebookDashVideoOnlyUrl(bestCand.url) {
-                                resolvedAudio = otherAudioUrl
+                                resolvedAudio = (bestCand.videoId.flatMap { globalAudioByVideoId[$0] }) ?? otherAudioUrl
                             } else {
                                 resolvedAudio = nil
                             }
@@ -2776,8 +2925,9 @@ final class MultiPlatformExtractor {
                     if vIdx == 0 {
                         for cand in groupCands where optionSeenUrls.insert(cand.url).inserted {
                             let resolvedAudio = cand.audioUrl
-                                ?? (cand.videoId.flatMap { globalAudioByVideoId[$0] })
-                                ?? (isFacebookDashVideoOnlyUrl(cand.url) ? fallbackDashAudioUrl : nil)
+                                ?? (isFacebookDashVideoOnlyUrl(cand.url)
+                                    ? ((cand.videoId.flatMap { globalAudioByVideoId[$0] }) ?? fallbackDashAudioUrl)
+                                    : nil)
                             options.append(
                                 MediaOption(
                                     url: cand.url,
@@ -2794,8 +2944,9 @@ final class MultiPlatformExtractor {
                         }
                     } else if let best = groupCands.first, optionSeenUrls.insert(best.url).inserted {
                         let resolvedAudio = best.audioUrl
-                            ?? (best.videoId.flatMap { globalAudioByVideoId[$0] })
-                            ?? (isFacebookDashVideoOnlyUrl(best.url) ? fallbackDashAudioUrl : nil)
+                            ?? (isFacebookDashVideoOnlyUrl(best.url)
+                                ? ((best.videoId.flatMap { globalAudioByVideoId[$0] }) ?? fallbackDashAudioUrl)
+                                : nil)
                         options.append(
                             MediaOption(
                                 url: best.url,
@@ -2831,10 +2982,8 @@ final class MultiPlatformExtractor {
                     let resolvedAudioUrl: String?
                     if let directAudio = cand.audioUrl {
                         resolvedAudioUrl = directAudio
-                    } else if let vid = cand.videoId, let byVid = globalAudioByVideoId[vid] {
-                        resolvedAudioUrl = byVid
                     } else if cand.mediaType == .video && isFacebookDashVideoOnlyUrl(cand.url) {
-                        resolvedAudioUrl = fallbackDashAudioUrl
+                        resolvedAudioUrl = (cand.videoId.flatMap { globalAudioByVideoId[$0] }) ?? fallbackDashAudioUrl
                     } else {
                         resolvedAudioUrl = nil
                     }
@@ -4595,6 +4744,17 @@ final class MultiPlatformExtractor {
         if lower.hasPrefix("http%3a%2f%2f") || lower.hasPrefix("https%3a%2f%2f") {
             if let decoded = cleaned.removingPercentEncoding {
                 cleaned = decoded
+            }
+        }
+        let cleanedLower = cleaned.lowercased()
+        if cleanedLower.contains("fbcdn.net") || cleanedLower.contains("cdninstagram.com") {
+            if let regex = try? NSRegularExpression(pattern: #"([?&])(?:byte(?:start|end)=\d+&?)+"#, options: [.caseInsensitive]) {
+                let nsRange = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+                cleaned = regex.stringByReplacingMatches(in: cleaned, options: [], range: nsRange, withTemplate: "$1")
+            }
+            cleaned = cleaned.replacingOccurrences(of: "?&", with: "?")
+            while cleaned.hasSuffix("?") || cleaned.hasSuffix("&") {
+                cleaned.removeLast()
             }
         }
         return cleaned
