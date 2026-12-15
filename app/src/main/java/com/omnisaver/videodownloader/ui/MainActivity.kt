@@ -38,7 +38,9 @@ import com.omnisaver.videodownloader.model.UrlSource
 import com.omnisaver.videodownloader.ota.OtaReleaseInfo
 import com.omnisaver.videodownloader.ota.OtaUpdateManager
 import com.omnisaver.videodownloader.util.AuthCookieStore
+import com.omnisaver.videodownloader.util.DownloadedLedgerStore
 import com.omnisaver.videodownloader.util.UrlDetector
+import com.omnisaver.videodownloader.util.VaultAuthHelper
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -191,7 +193,7 @@ class MainActivity : AppCompatActivity() {
         btnPlayCompleted = findViewById(R.id.btnPlayCompleted)
         btnShareCompleted = findViewById(R.id.btnShareCompleted)
 
-        tvAppVersionSubtitle.text = "v${otaUpdateManager.getCurrentVersionName()} • 5 Nền tảng"
+        tvAppVersionSubtitle.text = "v${otaUpdateManager.getCurrentVersionName()} • 9 Nền tảng"
 
         val prefs = getSharedPreferences("omni_prefs", Context.MODE_PRIVATE)
         switchAutoClipboard.isChecked = prefs.getBoolean("auto_clipboard", true)
@@ -414,6 +416,8 @@ class MainActivity : AppCompatActivity() {
         cardExtracting.visibility = View.VISIBLE
 
         activeProgressJob?.cancel()
+        val saveToVault = VaultAuthHelper(this).isVaultModeEnabled
+        val ledger = DownloadedLedgerStore(this)
         activeProgressJob = lifecycleScope.launch {
             var completedFiles = 0
             var succeededLinks = 0
@@ -450,8 +454,9 @@ class MainActivity : AppCompatActivity() {
                 var linkDownloadedAtLeastOne = false
                 for (option in targetOptions) {
                     val fileName = omniDownloadManager.buildFileName(mediaInfo, option)
-                    val targetFile = omniDownloadManager.getTargetFile(mediaInfo, fileName)
+                    val targetFile = omniDownloadManager.getTargetFile(mediaInfo, fileName, saveToVault)
                     if (targetFile.exists() && targetFile.length() > 0L) {
+                        ledger.markDownloaded(option.url, mediaInfo.platform, option.mediaType)
                         completedFiles++
                         linkDownloadedAtLeastOne = true
                         lastCompletedFile = targetFile
@@ -461,7 +466,7 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     val downloadId = try {
-                        omniDownloadManager.enqueueDownload(mediaInfo, option, fileName)
+                        omniDownloadManager.enqueueDownload(mediaInfo, option, fileName, saveToVault)
                     } catch (_: Exception) {
                         continue
                     }
@@ -473,7 +478,7 @@ class MainActivity : AppCompatActivity() {
                     progressBarDownload.progress = 0
                     tvDownloadBytes.text = "Đang tải từ ${mediaInfo.platform.displayName}..."
 
-                    omniDownloadManager.observeDownloadProgress(downloadId, mediaInfo, option, fileName)
+                    omniDownloadManager.observeDownloadProgress(downloadId, mediaInfo, option, fileName, saveToVault)
                         .collect { state ->
                             when (state) {
                                 is DownloadProgressState.Idle -> Unit
@@ -491,6 +496,7 @@ class MainActivity : AppCompatActivity() {
                                     tvDownloadBytes.text = "Link ${linkIdx + 1}/${urls.size} • $downloadedStr / $totalStr"
                                 }
                                 is DownloadProgressState.Completed -> {
+                                    ledger.markDownloaded(state.option.url, state.mediaInfo.platform, state.option.mediaType)
                                     completedFiles++
                                     linkDownloadedAtLeastOne = true
                                     lastCompletedFile = File(state.filePath)
@@ -532,10 +538,25 @@ class MainActivity : AppCompatActivity() {
                 editUrl.setSelection(editUrl.text.length)
                 triggerExtraction(url, UrlSource.INTENT)
             }
+        } else if (incomingIntent?.action == Intent.ACTION_VIEW) {
+            val dataUri = incomingIntent.data ?: return
+            if (dataUri.scheme.equals("omnisaver", ignoreCase = true)) {
+                val rawParam = dataUri.getQueryParameter("url") ?: dataUri.toString()
+                val url = UrlDetector.extractFirstUrl(rawParam)
+                if (!url.isNullOrBlank()) {
+                    incomingIntent.data = null
+                    editUrl.setText(url)
+                    editUrl.setSelection(editUrl.text.length)
+                    triggerExtraction(url, UrlSource.INTENT)
+                }
+            }
         }
     }
 
     private fun checkClipboardAutomatically() {
+        val currentInput = editUrl.text?.toString().orEmpty()
+        if (currentInput.contains('\n')) return
+
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
         val clipText = clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString() ?: return
         val url = UrlDetector.extractFirstUrl(clipText) ?: return
@@ -545,7 +566,7 @@ class MainActivity : AppCompatActivity() {
         if (cleaned == lastClipboardUrl) return
         lastClipboardUrl = cleaned
 
-        if (editUrl.text.isNullOrBlank() || editUrl.text.toString() != cleaned) {
+        if (currentInput.isBlank() || currentInput != cleaned) {
             editUrl.setText(cleaned)
             editUrl.setSelection(editUrl.text.length)
             Toast.makeText(
@@ -634,16 +655,21 @@ class MainActivity : AppCompatActivity() {
         cardCompleted.visibility = View.GONE
         cardDownloadProgress.visibility = View.VISIBLE
 
+        val saveToVault = VaultAuthHelper(this).isVaultModeEnabled
+        val ledger = DownloadedLedgerStore(this)
+
         activeProgressJob?.cancel()
         activeProgressJob = lifecycleScope.launch {
             var completedCount = 0
             var lastCompletedFile: File? = null
             var lastOption: MediaOption = options.first()
+            val failedOptions = ArrayList<MediaOption>()
 
             for ((idx, option) in options.withIndex()) {
                 val fileName = omniDownloadManager.buildFileName(mediaInfo, option)
-                val targetFile = omniDownloadManager.getTargetFile(mediaInfo, fileName)
+                val targetFile = omniDownloadManager.getTargetFile(mediaInfo, fileName, saveToVault)
                 if (targetFile.exists() && targetFile.length() > 0L) {
+                    ledger.markDownloaded(option.url, mediaInfo.platform, option.mediaType)
                     completedCount++
                     lastCompletedFile = targetFile
                     lastOption = option
@@ -651,8 +677,9 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 val downloadId = try {
-                    omniDownloadManager.enqueueDownload(mediaInfo, option, fileName)
+                    omniDownloadManager.enqueueDownload(mediaInfo, option, fileName, saveToVault)
                 } catch (_: Exception) {
+                    failedOptions.add(option)
                     continue
                 }
 
@@ -661,7 +688,7 @@ class MainActivity : AppCompatActivity() {
                 tvDownloadPercent.text = "0%"
                 progressBarDownload.progress = 0
 
-                omniDownloadManager.observeDownloadProgress(downloadId, mediaInfo, option, fileName)
+                omniDownloadManager.observeDownloadProgress(downloadId, mediaInfo, option, fileName, saveToVault)
                     .collect { state ->
                         when (state) {
                             is DownloadProgressState.Idle -> Unit
@@ -679,11 +706,14 @@ class MainActivity : AppCompatActivity() {
                                 tvDownloadBytes.text = "Story ${idx + 1}/${options.size} • $downloadedStr / $totalStr"
                             }
                             is DownloadProgressState.Completed -> {
+                                ledger.markDownloaded(state.option.url, state.mediaInfo.platform, state.option.mediaType)
                                 completedCount++
                                 lastCompletedFile = File(state.filePath)
                                 lastOption = state.option
                             }
-                            is DownloadProgressState.Failed -> Unit
+                            is DownloadProgressState.Failed -> {
+                                failedOptions.add(option)
+                            }
                         }
                     }
             }
@@ -692,11 +722,26 @@ class MainActivity : AppCompatActivity() {
             if (lastCompletedFile != null) {
                 showCompletedCard(lastCompletedFile!!, mediaInfo, lastOption)
             }
-            Toast.makeText(
-                this@MainActivity,
-                "Đã tải xong $completedCount/${options.size} Story / Video vào thư viện!",
-                Toast.LENGTH_LONG
-            ).show()
+            if (failedOptions.isNotEmpty() && !isFinishing) {
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Còn ${failedOptions.size} mục bị lỗi mạng")
+                    .setMessage("Đã tải xong $completedCount/${options.size} mục. Bạn có muốn tự động thử lại ${failedOptions.size} mục còn lỗi không?")
+                    .setPositiveButton("Thử lại ngay") { _, _ ->
+                        startBatchDownloadNow(mediaInfo, failedOptions)
+                    }
+                    .setNegativeButton("Đóng", null)
+                    .show()
+            } else {
+                Toast.makeText(
+                    this@MainActivity,
+                    if (saveToVault) {
+                        "🔒 Đã lưu $completedCount/${options.size} mục vào Kho Bí mật!"
+                    } else {
+                        "Đã tải xong $completedCount/${options.size} Story / Video vào thư viện!"
+                    },
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         }
     }
 
@@ -721,16 +766,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startDownloadNow(mediaInfo: ExtractedMediaInfo, option: MediaOption) {
+        val saveToVault = VaultAuthHelper(this).isVaultModeEnabled
+        val ledger = DownloadedLedgerStore(this)
         val fileName = omniDownloadManager.buildFileName(mediaInfo, option)
-        val targetFile = omniDownloadManager.getTargetFile(mediaInfo, fileName)
+        val targetFile = omniDownloadManager.getTargetFile(mediaInfo, fileName, saveToVault)
         if (targetFile.exists() && targetFile.length() > 0L) {
+            ledger.markDownloaded(option.url, mediaInfo.platform, option.mediaType)
             Toast.makeText(this, "Tệp đã có sẵn trong thư viện!", Toast.LENGTH_SHORT).show()
             showCompletedCard(targetFile, mediaInfo, option)
             return
         }
 
         val downloadId = try {
-            omniDownloadManager.enqueueDownload(mediaInfo, option, fileName)
+            omniDownloadManager.enqueueDownload(mediaInfo, option, fileName, saveToVault)
         } catch (e: Exception) {
             Toast.makeText(this, "Lỗi khởi tạo tải xuống: ${e.message}", Toast.LENGTH_LONG).show()
             return
@@ -745,7 +793,7 @@ class MainActivity : AppCompatActivity() {
 
         activeProgressJob?.cancel()
         activeProgressJob = lifecycleScope.launch {
-            omniDownloadManager.observeDownloadProgress(downloadId, mediaInfo, option, fileName)
+            omniDownloadManager.observeDownloadProgress(downloadId, mediaInfo, option, fileName, saveToVault)
                 .collectLatest { state ->
                     when (state) {
                         is DownloadProgressState.Idle -> Unit
@@ -763,9 +811,14 @@ class MainActivity : AppCompatActivity() {
                             tvDownloadBytes.text = "$downloadedStr / $totalStr"
                         }
                         is DownloadProgressState.Completed -> {
+                            ledger.markDownloaded(state.option.url, state.mediaInfo.platform, state.option.mediaType)
                             cardDownloadProgress.visibility = View.GONE
                             showCompletedCard(File(state.filePath), state.mediaInfo, state.option)
-                            Toast.makeText(this@MainActivity, "Đã tải xong: ${state.fileName}", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                this@MainActivity,
+                                if (saveToVault) "🔒 Đã lưu Kho Bí mật: ${state.fileName}" else "Đã tải xong: ${state.fileName}",
+                                Toast.LENGTH_SHORT
+                            ).show()
                         }
                         is DownloadProgressState.Failed -> {
                             cardDownloadProgress.visibility = View.GONE
@@ -781,7 +834,11 @@ class MainActivity : AppCompatActivity() {
         tvCompletedPlatform.text = mediaInfo.platform.displayName
         tvCompletedPlatform.background = LiquidGlassHelper.createPlatformGlassPill(mediaInfo.platform.badgeColorHex, fillAlpha = 135)
         tvCompletedTitle.text = file.name
-        tvCompletedPath.text = file.absolutePath
+        tvCompletedPath.text = if (file.absolutePath.contains("PrivateVault")) {
+            "🔒 Kho Bí mật (Ẩn khỏi Thư viện ảnh công khai)"
+        } else {
+            file.absolutePath
+        }
 
         val item = DownloadedFileItem(
             filePath = file.absolutePath,
@@ -819,6 +876,10 @@ class MainActivity : AppCompatActivity() {
             SocialPlatform.INSTAGRAM,
             SocialPlatform.X_TWITTER,
             SocialPlatform.TIKTOK,
+            SocialPlatform.DOUYIN,
+            SocialPlatform.YOUTUBE,
+            SocialPlatform.PINTEREST,
+            SocialPlatform.REDDIT,
             SocialPlatform.THREADS
         )
         var selectedIndex = platforms.indexOf(defaultPlatform).coerceAtLeast(0)

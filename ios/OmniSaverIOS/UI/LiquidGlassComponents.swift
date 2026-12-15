@@ -13,6 +13,14 @@ extension SocialPlatform {
             return Color(red: 0.96, green: 0.45, blue: 0.71) // #F472B6
         case .tiktok:
             return Color(red: 0.13, green: 0.83, blue: 0.93) // #22D3EE
+        case .douyin:
+            return Color(red: 0.98, green: 0.24, blue: 0.48) // #FA3D7A
+        case .youtube:
+            return Color(red: 1.00, green: 0.18, blue: 0.24) // #FF2E3D
+        case .pinterest:
+            return Color(red: 0.90, green: 0.16, blue: 0.24) // #E6283D
+        case .reddit:
+            return Color(red: 1.00, green: 0.34, blue: 0.13) // #FF5722
         case .xTwitter:
             return Color(red: 0.58, green: 0.64, blue: 0.72) // #94A3B8
         case .threads:
@@ -30,6 +38,14 @@ extension SocialPlatform {
             return "camera.aperture"
         case .tiktok:
             return "music.note.tv.fill"
+        case .douyin:
+            return "music.quarternote.3"
+        case .youtube:
+            return "play.rectangle.fill"
+        case .pinterest:
+            return "pin.circle.fill"
+        case .reddit:
+            return "flame.circle.fill"
         case .xTwitter:
             return "bubble.left.and.text.bubble.right.fill"
         case .threads:
@@ -546,6 +562,10 @@ struct AuthenticatedRemoteImage<Placeholder: View>: View {
         case .facebook: return (.facebook, "https://www.facebook.com/")
         case .instagram: return (.instagram, "https://www.instagram.com/")
         case .tiktok: return (.tiktok, "https://www.tiktok.com/")
+        case .douyin: return (.douyin, "https://www.douyin.com/")
+        case .youtube: return (.youtube, "https://www.youtube.com/")
+        case .pinterest: return (.pinterest, "https://www.pinterest.com/")
+        case .reddit: return (.reddit, "https://www.reddit.com/")
         case .xTwitter: return (.xTwitter, "https://x.com/")
         case .threads: return (.threads, "https://www.threads.net/")
         case .unknown:
@@ -557,6 +577,18 @@ struct AuthenticatedRemoteImage<Placeholder: View>: View {
             }
             if lower.contains("tiktokcdn") || lower.contains("ibytedtos") || lower.contains("muscdn") {
                 return (.tiktok, "https://www.tiktok.com/")
+            }
+            if lower.contains("douyinpic") || lower.contains("bytedance") || lower.contains("snssdk") || lower.contains("byteimg") {
+                return (.douyin, "https://www.douyin.com/")
+            }
+            if lower.contains("ytimg") || lower.contains("googlevideo") {
+                return (.youtube, "https://www.youtube.com/")
+            }
+            if lower.contains("pinimg.com") {
+                return (.pinterest, "https://www.pinterest.com/")
+            }
+            if lower.contains("redd.it") || lower.contains("redditmedia") {
+                return (.reddit, "https://www.reddit.com/")
             }
             if lower.contains("twimg.com") {
                 return (.xTwitter, "https://x.com/")

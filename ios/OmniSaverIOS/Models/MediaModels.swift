@@ -4,6 +4,10 @@ enum SocialPlatform: String, CaseIterable, Codable, Identifiable {
     case facebook = "FACEBOOK"
     case instagram = "INSTAGRAM"
     case tiktok = "TIKTOK"
+    case douyin = "DOUYIN"
+    case youtube = "YOUTUBE"
+    case pinterest = "PINTEREST"
+    case reddit = "REDDIT"
     case xTwitter = "X_TWITTER"
     case threads = "THREADS"
     case unknown = "UNKNOWN"
@@ -15,6 +19,10 @@ enum SocialPlatform: String, CaseIterable, Codable, Identifiable {
         case .facebook: return "Facebook"
         case .instagram: return "Instagram"
         case .tiktok: return "TikTok"
+        case .douyin: return "Douyin"
+        case .youtube: return "YouTube"
+        case .pinterest: return "Pinterest"
+        case .reddit: return "Reddit"
         case .xTwitter: return "X (Twitter)"
         case .threads: return "Threads"
         case .unknown: return "Web Media"
@@ -26,6 +34,10 @@ enum SocialPlatform: String, CaseIterable, Codable, Identifiable {
         case .facebook: return "Facebook"
         case .instagram: return "Instagram"
         case .tiktok: return "TikTok"
+        case .douyin: return "Douyin"
+        case .youtube: return "YouTube"
+        case .pinterest: return "Pinterest"
+        case .reddit: return "Reddit"
         case .xTwitter: return "X"
         case .threads: return "Threads"
         case .unknown: return "Web"
@@ -37,6 +49,10 @@ enum SocialPlatform: String, CaseIterable, Codable, Identifiable {
         case .facebook: return "https://m.facebook.com/"
         case .instagram: return "https://www.instagram.com/accounts/login/"
         case .tiktok: return "https://www.tiktok.com/login"
+        case .douyin: return "https://www.douyin.com/"
+        case .youtube: return "https://accounts.google.com/ServiceLogin?service=youtube"
+        case .pinterest: return "https://www.pinterest.com/login/"
+        case .reddit: return "https://www.reddit.com/login/"
         case .xTwitter: return "https://x.com/i/flow/login"
         case .threads: return "https://www.threads.net/login"
         case .unknown: return "https://www.facebook.com/"
@@ -48,6 +64,10 @@ enum SocialPlatform: String, CaseIterable, Codable, Identifiable {
         case .facebook: return ["facebook.com", "fb.com"]
         case .instagram: return ["instagram.com"]
         case .tiktok: return ["tiktok.com"]
+        case .douyin: return ["douyin.com", "iesdouyin.com"]
+        case .youtube: return ["youtube.com", "google.com", "youtu.be"]
+        case .pinterest: return ["pinterest.com", "pinimg.com"]
+        case .reddit: return ["reddit.com", "redd.it"]
         case .xTwitter: return ["x.com", "twitter.com"]
         case .threads: return ["threads.net", "threads.com", "instagram.com"]
         case .unknown: return []
@@ -55,7 +75,7 @@ enum SocialPlatform: String, CaseIterable, Codable, Identifiable {
     }
 
     static var supportedPlatforms: [SocialPlatform] {
-        [.facebook, .tiktok, .instagram, .xTwitter, .threads]
+        [.facebook, .tiktok, .douyin, .instagram, .youtube, .pinterest, .reddit, .xTwitter, .threads]
     }
 }
 
@@ -153,10 +173,68 @@ struct DownloadedItem: Identifiable, Codable, Hashable {
     let createdAt: Date
     let savedToPhotos: Bool
     let mediaType: MediaType
+    let isPrivateVault: Bool
+
+    init(
+        id: String,
+        title: String,
+        platformName: String,
+        qualityLabel: String,
+        fileName: String,
+        localRelativePath: String,
+        fileSizeBytes: Int64,
+        createdAt: Date,
+        savedToPhotos: Bool,
+        mediaType: MediaType,
+        isPrivateVault: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.platformName = platformName
+        self.qualityLabel = qualityLabel
+        self.fileName = fileName
+        self.localRelativePath = localRelativePath
+        self.fileSizeBytes = fileSizeBytes
+        self.createdAt = createdAt
+        self.savedToPhotos = savedToPhotos
+        self.mediaType = mediaType
+        self.isPrivateVault = isPrivateVault
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case platformName
+        case qualityLabel
+        case fileName
+        case localRelativePath
+        case fileSizeBytes
+        case createdAt
+        case savedToPhotos
+        case mediaType
+        case isPrivateVault
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.platformName = try container.decode(String.self, forKey: .platformName)
+        self.qualityLabel = try container.decode(String.self, forKey: .qualityLabel)
+        self.fileName = try container.decode(String.self, forKey: .fileName)
+        self.localRelativePath = try container.decode(String.self, forKey: .localRelativePath)
+        self.fileSizeBytes = try container.decode(Int64.self, forKey: .fileSizeBytes)
+        self.createdAt = try container.decode(Date.self, forKey: .createdAt)
+        self.savedToPhotos = try container.decode(Bool.self, forKey: .savedToPhotos)
+        self.mediaType = try container.decode(MediaType.self, forKey: .mediaType)
+        self.isPrivateVault = try container.decodeIfPresent(Bool.self, forKey: .isPrivateVault) ?? false
+    }
 
     var fileURL: URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        return docs.appendingPathComponent(localRelativePath)
+        let baseDir: URL = isPrivateVault
+            ? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            : FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        return baseDir.appendingPathComponent(localRelativePath)
     }
 
     var formattedSize: String {
@@ -243,8 +321,20 @@ enum UrlDetector {
         if lower.contains("instagram.com") || lower.contains("instagr.am") {
             return .instagram
         }
-        if lower.contains("tiktok.com") || lower.contains("douyin.com") {
+        if lower.contains("douyin.com") || lower.contains("iesdouyin.com") {
+            return .douyin
+        }
+        if lower.contains("tiktok.com") {
             return .tiktok
+        }
+        if lower.contains("youtube.com") || lower.contains("youtu.be") {
+            return .youtube
+        }
+        if lower.contains("pinterest.") || lower.contains("pin.it") {
+            return .pinterest
+        }
+        if lower.contains("reddit.com") || lower.contains("redd.it") || lower.contains("v.redd.it") {
+            return .reddit
         }
         if lower.contains("twitter.com") || lower.contains("x.com") || lower.contains("t.co/") {
             return .xTwitter

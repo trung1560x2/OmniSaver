@@ -11,6 +11,10 @@ enum class SocialPlatform(
     X_TWITTER("X / Twitter", "X", "#1DA1F2", "https://www.x.com/", "https://www.x.com"),
     INSTAGRAM("Instagram", "Instagram", "#E1306C", "https://www.instagram.com/", "https://www.instagram.com"),
     TIKTOK("TikTok", "TikTok", "#00B4DB", "https://www.tiktok.com/", "https://www.tiktok.com"),
+    DOUYIN("Douyin", "Douyin", "#FE2C55", "https://www.douyin.com/", "https://www.douyin.com"),
+    YOUTUBE("YouTube", "YouTube", "#FF0000", "https://www.youtube.com/", "https://www.youtube.com"),
+    PINTEREST("Pinterest", "Pinterest", "#E60023", "https://www.pinterest.com/", "https://www.pinterest.com"),
+    REDDIT("Reddit", "Reddit", "#FF4500", "https://www.reddit.com/", "https://www.reddit.com"),
     THREADS("Threads", "Threads", "#333333", "https://www.threads.net/", "https://www.threads.net"),
     UNKNOWN("Web / Khác", "Other", "#607D8B", "https://www.google.com/", "https://www.google.com")
 }

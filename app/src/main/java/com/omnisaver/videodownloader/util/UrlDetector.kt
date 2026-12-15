@@ -101,7 +101,14 @@ object UrlDetector {
             matches("facebook.com", "fb.watch", "fb.gg", "fb.com") -> SocialPlatform.FACEBOOK
             matches("x.com", "twitter.com", "t.co", "vxtwitter.com", "fxtwitter.com") -> SocialPlatform.X_TWITTER
             matches("instagram.com", "instagr.am", "ddinstagram.com") -> SocialPlatform.INSTAGRAM
-            matches("tiktok.com", "vm.tiktok.com", "vt.tiktok.com", "douyin.com") -> SocialPlatform.TIKTOK
+            matches("douyin.com", "iesdouyin.com") -> SocialPlatform.DOUYIN
+            matches("tiktok.com", "vm.tiktok.com", "vt.tiktok.com") -> SocialPlatform.TIKTOK
+            matches("youtube.com", "youtu.be", "music.youtube.com") -> SocialPlatform.YOUTUBE
+            matches(
+                "pinterest.com", "pin.it", "pinterest.co.uk", "pinterest.jp",
+                "pinterest.fr", "pinterest.de", "pinterest.ca"
+            ) -> SocialPlatform.PINTEREST
+            matches("reddit.com", "redd.it", "v.redd.it", "old.reddit.com") -> SocialPlatform.REDDIT
             matches("threads.net", "threads.com") -> SocialPlatform.THREADS
             else -> SocialPlatform.UNKNOWN
         }

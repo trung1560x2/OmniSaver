@@ -215,6 +215,55 @@ struct SettingsSheetView: View {
                             }
                         }
                     }
+
+                    // Apple Shortcuts 1-Tap Share Guide Card
+                    LiquidGlassCard {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "bolt.circle.fill")
+                                    .foregroundColor(.cyan)
+                                Text("3. Chia sẻ nhanh từ Mạng xã hội (Apple Shortcuts)")
+                                    .font(.system(size: 14, weight: .bold, design: .rounded))
+                                    .foregroundColor(.white)
+                            }
+
+                            Text("Tạo phím tắt 1 bước trong ứng dụng Phím tắt (Shortcuts) để tải thẳng từ nút Chia sẻ của TikTok, Facebook, Instagram, YouTube, Pinterest, Reddit, Douyin mà không lo giới hạn ký Share Extension:")
+                                .font(.system(size: 12))
+                                .foregroundColor(.white.opacity(0.75))
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("• Bước 1: Mở Phím tắt (Shortcuts) → Tạo phím tắt mới → Bật \"Hiển thị trong Bảng chia sẻ\" (Show in Share Sheet).")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(.white.opacity(0.88))
+                                Text("• Bước 2: Thêm tác vụ \"Mở URL\" (Open URLs) với nội dung:")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(.white.opacity(0.88))
+
+                                Text("omnisaver://download?url=[Đầu vào phím tắt]")
+                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(.cyan)
+                                    .padding(10)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(Color.black.opacity(0.42))
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(Color.cyan.opacity(0.32), lineWidth: 1)
+                                    )
+                            }
+
+                            LiquidGlassPillButton(
+                                title: "Sao chép mẫu URL Scheme",
+                                systemImage: "doc.on.clipboard.fill",
+                                tintColor: .cyan
+                            ) {
+                                UIPasteboard.general.string = "omnisaver://download?url="
+                                statusBanner = "Đã sao chép mẫu omnisaver://download?url= vào bộ nhớ tạm!"
+                            }
+                        }
+                    }
                 }
                 .padding(16)
             }

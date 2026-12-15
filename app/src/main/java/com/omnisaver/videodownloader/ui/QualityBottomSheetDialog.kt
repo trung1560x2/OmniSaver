@@ -17,11 +17,14 @@ import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.card.MaterialCardView
+import com.google.android.material.switchmaterial.SwitchMaterial
 import com.omnisaver.videodownloader.R
 import com.omnisaver.videodownloader.model.ExtractedMediaInfo
 import com.omnisaver.videodownloader.model.MediaOption
 import com.omnisaver.videodownloader.model.MediaType
 import com.omnisaver.videodownloader.model.SocialPlatform
+import com.omnisaver.videodownloader.util.DownloadedLedgerStore
+import com.omnisaver.videodownloader.util.VaultAuthHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -111,16 +114,43 @@ class QualityBottomSheetDialog(
         val tvMultiSelectHint = root.findViewById<TextView>(R.id.tvMultiSelectHint)
         val btnToggleSelectAll = root.findViewById<TextView>(R.id.btnToggleSelectAll)
         val btnDownloadSelected = root.findViewById<com.google.android.material.button.MaterialButton>(R.id.btnDownloadSelected)
+        val switchSaveToVault = root.findViewById<SwitchMaterial>(R.id.switchSaveToVault)
+
+        val ledger = DownloadedLedgerStore(context)
+        val vaultAuth = VaultAuthHelper(context)
+        switchSaveToVault?.isChecked = vaultAuth.isVaultModeEnabled
+        switchSaveToVault?.setOnCheckedChangeListener { _, isChecked ->
+            vaultAuth.isVaultModeEnabled = isChecked
+        }
 
         val batchOptions = mediaInfo.batchDownloadOptions()
+        val unseenBatch = if (batchOptions.size >= 2) {
+            batchOptions.filter { !ledger.isDownloaded(it, mediaInfo.platform) }
+        } else {
+            emptyList()
+        }
+        val batchDownloadList = if (unseenBatch.isNotEmpty() && unseenBatch.size < batchOptions.size) {
+            unseenBatch
+        } else {
+            batchOptions
+        }
+
         if (batchOptions.size >= 2 && btnDownloadAllBatch != null) {
             btnDownloadAllBatch.visibility = View.VISIBLE
-            btnDownloadAllBatch.text = "TẢI TRỌN BỘ ${batchOptions.size} STORY / VIDEO (FULL HD)"
+            btnDownloadAllBatch.text = when {
+                unseenBatch.isNotEmpty() && unseenBatch.size < batchOptions.size ->
+                    "TẢI ${unseenBatch.size} MỤC MỚI (BỎ QUA ${batchOptions.size - unseenBatch.size} ĐÃ TẢI)"
+                unseenBatch.isEmpty() ->
+                    "TẢI LẠI TRỌN BỘ ${batchOptions.size} MỤC (ĐÃ TẢI HẾT)"
+                else ->
+                    "TẢI TRỌN BỘ ${batchOptions.size} STORY / VIDEO (FULL HD)"
+            }
             btnDownloadAllBatch.setOnClickListener {
+                vaultAuth.isVaultModeEnabled = switchSaveToVault?.isChecked ?: vaultAuth.isVaultModeEnabled
                 if (onBatchSelected != null) {
-                    onBatchSelected.invoke(batchOptions)
+                    onBatchSelected.invoke(batchDownloadList)
                 } else {
-                    batchOptions.forEach { opt -> onOptionSelected(opt) }
+                    batchDownloadList.forEach { opt -> onOptionSelected(opt) }
                 }
                 dismiss()
             }
@@ -129,7 +159,14 @@ class QualityBottomSheetDialog(
         }
 
         val selectedIndices = LinkedHashSet<Int>()
-        val initialIdx = mediaInfo.options.indexOfFirst { it.isHighestQuality }.takeIf { it >= 0 } ?: 0
+        val initialIdx = mediaInfo.options.indexOfFirst {
+            it.isHighestQuality && !ledger.isDownloaded(it, mediaInfo.platform)
+        }.takeIf { it >= 0 }
+            ?: mediaInfo.options.indexOfFirst {
+                it.mediaType != MediaType.AUDIO && !ledger.isDownloaded(it, mediaInfo.platform)
+            }.takeIf { it >= 0 }
+            ?: mediaInfo.options.indexOfFirst { it.isHighestQuality }.takeIf { it >= 0 }
+            ?: 0
         if (mediaInfo.options.isNotEmpty()) {
             selectedIndices.add(initialIdx)
         }
@@ -141,6 +178,9 @@ class QualityBottomSheetDialog(
             mediaInfo.options.indices.filter { mediaInfo.options[it].mediaType != MediaType.AUDIO }
                 .ifEmpty { mediaInfo.options.indices.toList() }
         }
+        val unseenTargetIndices = selectAllTargetIndices.filter {
+            !ledger.isDownloaded(mediaInfo.options[it], mediaInfo.platform)
+        }
 
         val rvOptions = root.findViewById<RecyclerView>(R.id.rvQualityOptions)
         rvOptions.layoutManager = LinearLayoutManager(context)
@@ -149,10 +189,12 @@ class QualityBottomSheetDialog(
             val count = selectedIndices.size
             tvMultiSelectHint?.text = "TÍCH CHỌN ĐA MỤC (ĐÃ CHỌN $count)"
             val allSelected = selectAllTargetIndices.isNotEmpty() && selectAllTargetIndices.all { it in selectedIndices }
-            btnToggleSelectAll?.text = if (allSelected) {
-                "Chỉ chọn tốt nhất"
-            } else {
-                "Chọn tất cả (${selectAllTargetIndices.size})"
+            val hasUnseenSubset = unseenTargetIndices.isNotEmpty() && unseenTargetIndices.size < selectAllTargetIndices.size
+            val allUnseenSelected = hasUnseenSubset && unseenTargetIndices.all { it in selectedIndices }
+            btnToggleSelectAll?.text = when {
+                allSelected -> "Chỉ chọn tốt nhất"
+                hasUnseenSubset && !allUnseenSelected -> "Chọn mục mới (${unseenTargetIndices.size}/${selectAllTargetIndices.size})"
+                else -> "Chọn tất cả (${selectAllTargetIndices.size})"
             }
             if (btnDownloadSelected != null) {
                 btnDownloadSelected.isEnabled = count > 0
@@ -168,6 +210,7 @@ class QualityBottomSheetDialog(
         val adapter = QualityOptionAdapter(
             options = mediaInfo.options,
             platform = mediaInfo.platform,
+            ledger = ledger,
             selectedIndices = selectedIndices,
             onToggleIndex = { pos ->
                 if (selectedIndices.contains(pos)) {
@@ -178,6 +221,7 @@ class QualityBottomSheetDialog(
                 refreshMultiSelectFooter()
             },
             onInstantSingleDownload = { singleOpt ->
+                vaultAuth.isVaultModeEnabled = switchSaveToVault?.isChecked ?: vaultAuth.isVaultModeEnabled
                 onOptionSelected(singleOpt)
                 dismiss()
             }
@@ -186,11 +230,19 @@ class QualityBottomSheetDialog(
 
         btnToggleSelectAll?.setOnClickListener {
             val allSelected = selectAllTargetIndices.isNotEmpty() && selectAllTargetIndices.all { it in selectedIndices }
+            val hasUnseenSubset = unseenTargetIndices.isNotEmpty() && unseenTargetIndices.size < selectAllTargetIndices.size
+            val allUnseenSelected = hasUnseenSubset && unseenTargetIndices.all { it in selectedIndices }
             selectedIndices.clear()
-            if (allSelected) {
-                if (mediaInfo.options.isNotEmpty()) selectedIndices.add(initialIdx)
-            } else {
-                selectedIndices.addAll(selectAllTargetIndices)
+            when {
+                allSelected -> {
+                    if (mediaInfo.options.isNotEmpty()) selectedIndices.add(initialIdx)
+                }
+                hasUnseenSubset && !allUnseenSelected -> {
+                    selectedIndices.addAll(unseenTargetIndices)
+                }
+                else -> {
+                    selectedIndices.addAll(selectAllTargetIndices)
+                }
             }
             adapter.notifyDataSetChanged()
             refreshMultiSelectFooter()
@@ -199,6 +251,7 @@ class QualityBottomSheetDialog(
         btnDownloadSelected?.setOnClickListener {
             val chosen = selectedIndices.sorted().mapNotNull { mediaInfo.options.getOrNull(it) }
             if (chosen.isEmpty()) return@setOnClickListener
+            vaultAuth.isVaultModeEnabled = switchSaveToVault?.isChecked ?: vaultAuth.isVaultModeEnabled
             if (chosen.size == 1) {
                 onOptionSelected(chosen.first())
             } else if (onBatchSelected != null) {
@@ -429,6 +482,7 @@ class QualityBottomSheetDialog(
     private inner class QualityOptionAdapter(
         private val options: List<MediaOption>,
         private val platform: SocialPlatform,
+        private val ledger: DownloadedLedgerStore,
         private val selectedIndices: Set<Int>,
         private val onToggleIndex: (Int) -> Unit,
         private val onInstantSingleDownload: (MediaOption) -> Unit
@@ -443,6 +497,7 @@ class QualityBottomSheetDialog(
             val tvTypeBadge: TextView = view.findViewById(R.id.tvTypeBadge)
             val tvExtensionAndSize: TextView = view.findViewById(R.id.tvExtensionAndSize)
             val tvBestQualityBadge: TextView = view.findViewById(R.id.tvBestQualityBadge)
+            val tvDownloadedBadge: TextView = view.findViewById(R.id.tvDownloadedBadge)
             val tvNoWatermarkBadge: TextView = view.findViewById(R.id.tvNoWatermarkBadge)
             val ivDownloadAction: ImageView = view.findViewById(R.id.ivDownloadAction)
         }
@@ -549,7 +604,14 @@ class QualityBottomSheetDialog(
                 holder.tvBestQualityBadge.visibility = View.GONE
             }
 
-            if (option.isNoWatermark && platform == SocialPlatform.TIKTOK) {
+            if (ledger.isDownloaded(option, platform)) {
+                holder.tvDownloadedBadge.visibility = View.VISIBLE
+                holder.tvDownloadedBadge.background = LiquidGlassHelper.createPlatformGlassPill("#16A34A")
+            } else {
+                holder.tvDownloadedBadge.visibility = View.GONE
+            }
+
+            if (option.isNoWatermark && (platform == SocialPlatform.TIKTOK || platform == SocialPlatform.DOUYIN)) {
                 holder.tvNoWatermarkBadge.visibility = View.VISIBLE
                 holder.tvNoWatermarkBadge.background = LiquidGlassHelper.createPlatformGlassPill("#06B6D4")
             } else {

@@ -31,12 +31,23 @@ class MediaStorageRepository(private val context: Context) {
         }
     }
 
+    fun getPrivateVaultRootDirectory(): File {
+        return File(context.filesDir, "PrivateVault").apply {
+            if (!exists()) {
+                mkdirs()
+            }
+        }
+    }
+
     fun listDownloadedFiles(
         platformFilter: SocialPlatform? = null,
-        typeFilter: MediaType? = null
+        typeFilter: MediaType? = null,
+        query: String = "",
+        fromPrivateVault: Boolean = false
     ): List<DownloadedFileItem> {
-        val rootDir = getRootDirectory()
+        val rootDir = if (fromPrivateVault) getPrivateVaultRootDirectory() else getRootDirectory()
         if (!rootDir.exists()) return emptyList()
+        val trimmedQuery = query.trim().lowercase(Locale.ROOT)
 
         return rootDir.walkTopDown()
             .filter { it.isFile && it.length() > 0L }
@@ -56,10 +67,29 @@ class MediaStorageRepository(private val context: Context) {
             }
             .filter { item ->
                 (platformFilter == null || item.platform == platformFilter) &&
-                    (typeFilter == null || item.mediaType == typeFilter)
+                    (typeFilter == null || item.mediaType == typeFilter) &&
+                    (trimmedQuery.isEmpty() ||
+                        item.fileName.lowercase(Locale.ROOT).contains(trimmedQuery) ||
+                        item.platform.displayName.lowercase(Locale.ROOT).contains(trimmedQuery))
             }
             .sortedByDescending { it.lastModified }
             .toList()
+    }
+
+    fun moveOutOfVaultToPublic(item: DownloadedFileItem): File? {
+        val src = File(item.filePath)
+        if (!src.exists()) return null
+        val destDir = File(getRootDirectory(), item.platform.folderName).apply { mkdirs() }
+        val dest = File(destDir, src.name)
+        src.copyTo(dest, overwrite = true)
+        src.delete()
+        val resolvedMime = when (item.mediaType) {
+            MediaType.IMAGE -> if (dest.name.endsWith(".png", ignoreCase = true)) "image/png" else "image/jpeg"
+            MediaType.AUDIO -> if (dest.name.endsWith(".m4a", ignoreCase = true)) "audio/mp4" else "audio/mpeg"
+            MediaType.VIDEO -> "video/mp4"
+        }
+        MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), arrayOf(resolvedMime), null)
+        return dest
     }
 
     fun deleteFile(item: DownloadedFileItem): Boolean {

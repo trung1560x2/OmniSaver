@@ -1,11 +1,11 @@
 {
-    "versionCode":  15,
-    "versionName":  "2.7.3-FullHD",
-    "apkUrl":  "https://github.com/trung1560x2/OmniSaver/releases/download/v2.7.3-FullHD/OmniSaver_iOS27_LiquidGlass_v2.7.3_FullHD.apk",
-    "ipaUrl":  "https://github.com/trung1560x2/OmniSaver/releases/download/v2.7.3-FullHD/OmniSaver_iOS27_LiquidGlass_v2.7.3_FullHD.ipa",
-    "changelog":  "• Sửa triệt để lỗi tải Story Facebook bị màn hình đen & mất tiếng trên cả iPhone lẫn Android\n• Ưu tiên luồng H.264/Progressive Gốc tương thích 100% Apple Photos & Android Gallery trước VP9/AV1, không gắn nhầm audio DASH vào luồng Progressive\n• Vá bộ ghép fMP4 cho Story ngắn (<15 giây), chuẩn hóa header ftyp/isom, xử lý multi-trun và cắt bỏ tham số phân mảnh bytestart/byteend\n• Kiểm tra chữ ký MP4 hợp lệ trước khi lưu vào Thư viện Ảnh",
-    "publishedAt":  "2026-12-14",
-    "fileSizeBytes":  5394062,
-    "sha256":  "ab91877b3636cbfaa3e6e70de24c0e2907625860fa644b788b66560966f0ae92",
-    "forceUpdate":  false
+    "versionCode": 16,
+    "versionName": "2.8.0-FullHD",
+    "apkUrl": "https://github.com/trung1560x2/OmniSaver/releases/download/v2.8.0-FullHD/OmniSaver_iOS27_LiquidGlass_v2.8.0_FullHD.apk",
+    "ipaUrl": "https://github.com/trung1560x2/OmniSaver/releases/download/v2.8.0-FullHD/OmniSaver_iOS27_LiquidGlass_v2.8.0_FullHD.ipa",
+    "changelog": "• Chống tải trùng Story / Video / Ảnh: tự đánh dấu 'ĐÃ TẢI ✓' và ưu tiên chỉ tải mục mới khi bấm Tải trọn bộ\n• Hỗ trợ thêm 4 nền tảng: YouTube Shorts, Pinterest, Reddit (ghép video + âm thanh gốc) và Douyin không logo\n• Kho Bí mật khóa Face ID / Touch ID / Vân tay hoặc mã PIN (ẩn hoàn toàn khỏi Apple Photos & Thư viện ảnh máy) + Thanh tìm kiếm & bộ lọc Thư viện\n• iOS hỗ trợ URL Scheme omnisaver:// (dùng với Phím tắt Apple) + Banner tự bắt link Clipboard 1 chạm\n• Hàng đợi tự thử lại 3 lần khi rớt mạng + Kiểm tra cập nhật OTA động theo phiên bản cài trên iOS",
+    "publishedAt": "2026-12-15",
+    "fileSizeBytes": 5416530,
+    "sha256": "fbf310c5f17d7611e5f76c06a2b3c0c75e37fc935a9512dc4c0176e91f0f60d6",
+    "forceUpdate": false
 }

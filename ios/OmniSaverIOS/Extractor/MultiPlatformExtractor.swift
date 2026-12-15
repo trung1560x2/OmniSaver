@@ -441,6 +441,14 @@ final class MultiPlatformExtractor {
             desktopUpgradeInfo = await extractTwitterDirect(originalInput: effectivePageUrl, cleanUrl: cleanUrl)
         case .tiktok:
             desktopUpgradeInfo = await extractTikTokDirect(originalInput: effectivePageUrl, cleanUrl: cleanUrl)
+        case .douyin:
+            desktopUpgradeInfo = await extractDouyinDirect(originalInput: effectivePageUrl, cleanUrl: cleanUrl)
+        case .youtube:
+            desktopUpgradeInfo = await extractYouTubeDirect(originalInput: effectivePageUrl, cleanUrl: cleanUrl)
+        case .pinterest:
+            desktopUpgradeInfo = await extractPinterestDirect(originalInput: effectivePageUrl, cleanUrl: cleanUrl)
+        case .reddit:
+            desktopUpgradeInfo = await extractRedditDirect(originalInput: effectivePageUrl, cleanUrl: cleanUrl)
         case .threads:
             desktopUpgradeInfo = await extractThreadsDirect(originalInput: effectivePageUrl, cleanUrl: cleanUrl)
         case .unknown:
@@ -753,9 +761,11 @@ final class MultiPlatformExtractor {
                 lower.contains("/share/r")
         case .instagram:
             return lower.contains("/reel") || lower.contains("/tv/") || lower.contains("/stories/")
-        case .tiktok:
+        case .tiktok, .douyin, .youtube:
             return true
-        case .threads, .xTwitter:
+        case .reddit:
+            return lower.contains("v.redd.it")
+        case .pinterest, .threads, .xTwitter:
             return false
         case .unknown:
             return true
@@ -772,6 +782,14 @@ final class MultiPlatformExtractor {
             return await extractTwitterDirect(originalInput: originalInput, cleanUrl: cleanUrl)
         case .tiktok:
             return await extractTikTokDirect(originalInput: originalInput, cleanUrl: cleanUrl)
+        case .douyin:
+            return await extractDouyinDirect(originalInput: originalInput, cleanUrl: cleanUrl)
+        case .youtube:
+            return await extractYouTubeDirect(originalInput: originalInput, cleanUrl: cleanUrl)
+        case .pinterest:
+            return await extractPinterestDirect(originalInput: originalInput, cleanUrl: cleanUrl)
+        case .reddit:
+            return await extractRedditDirect(originalInput: originalInput, cleanUrl: cleanUrl)
         case .facebook:
             return await extractFacebookDirect(originalInput: originalInput, cleanUrl: cleanUrl)
         case .instagram:
@@ -781,6 +799,737 @@ final class MultiPlatformExtractor {
         case .unknown:
             return nil
         }
+    }
+
+    // MARK: - Pinterest / Reddit / Douyin / YouTube Direct Extractors
+
+    private func extractPinterestDirect(originalInput: String, cleanUrl: String) async -> ExtractedMediaInfo? {
+        let resolvedUrl: String
+        if cleanUrl.lowercased().contains("pin.it") {
+            resolvedUrl = await resolveRedirectUrl(cleanUrl, userAgent: Self.desktopChromeUA)
+        } else {
+            resolvedUrl = cleanUrl
+        }
+
+        let cookie = AuthCookieStore.shared.getEffectiveCookie(for: .pinterest, targetUrl: resolvedUrl)
+        let mediaHeaders = buildMediaHeaders(for: .pinterest, cookie: cookie)
+        var pageHeaders: [String: String] = [
+            "User-Agent": Self.desktopChromeUA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9,vi;q=0.8",
+            "Referer": "https://www.pinterest.com/"
+        ]
+        if !cookie.isEmpty {
+            pageHeaders["Cookie"] = cookie
+        }
+
+        guard let (rawHtml, _) = await fetchText(url: resolvedUrl, headers: pageHeaders), !rawHtml.isEmpty else {
+            return nil
+        }
+
+        let unescaped = unescapeHtmlAndJson(rawHtml)
+        var options: [MediaOption] = []
+        var seenUrls = Set<String>()
+
+        // 1. Extract MP4 video URLs from pinimg.com
+        let videoMatches = regexMatches(
+            pattern: #"https?://[^"'\s<>\\]*\.pinimg\.com[^"'\s<>\\]*\.mp4(?:\?[^"'\s<>\\]*)?"#,
+            in: unescaped,
+            options: [.caseInsensitive]
+        )
+        var videoCandidates: [(url: String, score: Int, label: String)] = []
+        for match in videoMatches {
+            let candidate = sanitizeCandidateUrl(decodeJsonUnicodeString(match.fullMatch))
+            guard candidate.lowercased().hasPrefix("http"), seenUrls.insert(candidate).inserted else { continue }
+            let lower = candidate.lowercased()
+            let score: Int
+            let label: String
+            if lower.contains("1080") {
+                score = 1080
+                label = "Video Full HD 1080p (MP4)"
+            } else if lower.contains("720") {
+                score = 720
+                label = "Video HD 720p (MP4)"
+            } else if lower.contains("480") {
+                score = 480
+                label = "Video SD 480p (MP4)"
+            } else {
+                score = 600
+                label = "Video HD (MP4)"
+            }
+            videoCandidates.append((url: candidate, score: score, label: label))
+        }
+        videoCandidates.sort { $0.score > $1.score }
+        for (idx, item) in videoCandidates.enumerated() {
+            options.append(
+                MediaOption(
+                    url: item.url,
+                    qualityLabel: item.label,
+                    fileExtension: "mp4",
+                    mediaType: .video,
+                    isHighestQuality: idx == 0,
+                    isNoWatermark: true,
+                    customHeaders: mediaHeaders
+                )
+            )
+        }
+
+        // 2. Extract Original HD Images ("orig":{"url":"..."} or /originals/...)
+        var imageCandidates: [String] = []
+        for match in regexMatches(
+            pattern: #""orig"\s*:\s*\{[^}]*"url"\s*:\s*"([^"]+)""#,
+            in: unescaped,
+            options: [.caseInsensitive]
+        ) {
+            if let rawImg = match.group(1) {
+                let cleaned = sanitizeCandidateUrl(decodeJsonUnicodeString(rawImg))
+                if cleaned.lowercased().hasPrefix("http"), seenUrls.insert(cleaned).inserted {
+                    imageCandidates.append(cleaned)
+                }
+            }
+        }
+        for match in regexMatches(
+            pattern: #"https?://i\.pinimg\.com/originals/[^"'\s<>\\]+\.(?:jpg|jpeg|png|webp)(?:\?[^"'\s<>\\]*)?"#,
+            in: unescaped,
+            options: [.caseInsensitive]
+        ) {
+            let cleaned = sanitizeCandidateUrl(decodeJsonUnicodeString(match.fullMatch))
+            if cleaned.lowercased().hasPrefix("http"), seenUrls.insert(cleaned).inserted {
+                imageCandidates.append(cleaned)
+            }
+        }
+
+        let ogImage = sanitizeCandidateUrl(extractMetaContent(html: rawHtml, property: "og:image"))
+        if imageCandidates.isEmpty && ogImage.lowercased().hasPrefix("http") {
+            let upgraded = ogImage
+                .replacingOccurrences(of: "/236x/", with: "/originals/")
+                .replacingOccurrences(of: "/474x/", with: "/originals/")
+                .replacingOccurrences(of: "/564x/", with: "/originals/")
+                .replacingOccurrences(of: "/736x/", with: "/originals/")
+            if seenUrls.insert(upgraded).inserted {
+                imageCandidates.append(upgraded)
+            }
+        }
+
+        let hasVideos = !videoCandidates.isEmpty
+        for (idx, imgUrl) in imageCandidates.enumerated() {
+            let lowerExt = (URL(string: imgUrl)?.pathExtension ?? "").lowercased()
+            let ext = ["png", "webp", "jpg", "jpeg"].contains(lowerExt) ? (lowerExt == "jpeg" ? "jpg" : lowerExt) : "jpg"
+            options.append(
+                MediaOption(
+                    url: imgUrl,
+                    qualityLabel: hasVideos
+                        ? "Ảnh bìa (Cover)"
+                        : (imageCandidates.count > 1 ? "Ảnh gốc HD #\(idx + 1)" : "Ảnh gốc HD (Original)"),
+                    fileExtension: ext,
+                    mediaType: .image,
+                    isHighestQuality: !hasVideos && idx == 0,
+                    isNoWatermark: true,
+                    customHeaders: mediaHeaders
+                )
+            )
+        }
+
+        guard !options.isEmpty else { return nil }
+
+        let title = firstNonEmpty(
+            extractMetaContent(html: rawHtml, property: "og:title"),
+            extractMetaContent(html: rawHtml, property: "twitter:title"),
+            extractHtmlTagTitle(rawHtml),
+            "Pinterest Pin"
+        )
+        let author = firstNonEmpty(
+            extractMetaContent(html: rawHtml, property: "pinterestapp:pinner"),
+            "Pinterest"
+        )
+        let thumb = firstNonEmpty(ogImage, imageCandidates.first ?? "")
+
+        return ExtractedMediaInfo(
+            originalUrl: originalInput,
+            platform: .pinterest,
+            title: title,
+            author: author,
+            thumbnailUrl: thumb,
+            durationSeconds: 0,
+            options: options
+        )
+    }
+
+    private func extractRedditDirect(originalInput: String, cleanUrl: String) async -> ExtractedMediaInfo? {
+        var resolvedUrl = cleanUrl
+        let lowerInit = cleanUrl.lowercased()
+        if lowerInit.contains("redd.it") || lowerInit.contains("/s/") || lowerInit.contains("v.redd.it") {
+            resolvedUrl = await resolveRedirectUrl(cleanUrl, userAgent: Self.desktopChromeUA)
+        }
+        if resolvedUrl.lowercased().contains("v.redd.it") {
+            if let vidId = firstRegexMatch(pattern: #"v\.redd\.it/([A-Za-z0-9]+)"#, in: resolvedUrl)?.group(1) {
+                resolvedUrl = await resolveRedirectUrl("https://www.reddit.com/video/\(vidId)", userAgent: Self.desktopChromeUA)
+            }
+        }
+
+        let basePath = (resolvedUrl.components(separatedBy: "?").first ?? resolvedUrl)
+            .components(separatedBy: "#").first ?? resolvedUrl
+        let trimmedBase = basePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let jsonUrl = trimmedBase.lowercased().hasSuffix(".json")
+            ? "\(trimmedBase)?raw_json=1"
+            : "\(trimmedBase)/.json?raw_json=1"
+
+        let cookie = AuthCookieStore.shared.getEffectiveCookie(for: .reddit, targetUrl: resolvedUrl)
+        let mediaHeaders = buildMediaHeaders(for: .reddit, cookie: cookie)
+        var apiHeaders: [String: String] = [
+            "User-Agent": Self.desktopChromeUA,
+            "Accept": "application/json",
+            "Accept-Language": "en-US,en;q=0.9"
+        ]
+        if !cookie.isEmpty {
+            apiHeaders["Cookie"] = cookie
+        }
+
+        guard let (jsonStr, _) = await fetchText(url: jsonUrl, headers: apiHeaders),
+              let jsonData = jsonStr.data(using: .utf8),
+              let listings = (try? JSONSerialization.jsonObject(with: jsonData)) as? [[String: Any]],
+              let firstListing = listings.first,
+              let listingData = firstListing["data"] as? [String: Any],
+              let children = listingData["children"] as? [[String: Any]],
+              let firstChild = children.first,
+              let rawPostData = firstChild["data"] as? [String: Any] else {
+            return nil
+        }
+
+        let postData: [String: Any]
+        if let crossposts = rawPostData["crosspost_parent_list"] as? [[String: Any]],
+           let parent = crossposts.first,
+           rawPostData["secure_media"] == nil && (rawPostData["is_gallery"] as? Bool) != true {
+            postData = parent
+        } else {
+            postData = rawPostData
+        }
+
+        let title = firstNonEmpty(postData["title"] as? String ?? "", "Reddit Media")
+        let authorRaw = (postData["author"] as? String) ?? ""
+        let author = authorRaw.isEmpty ? "Reddit" : "u/\(authorRaw)"
+        let rawThumb = sanitizeCandidateUrl(postData["thumbnail"] as? String ?? "")
+        let thumbUrl = rawThumb.lowercased().hasPrefix("http") ? rawThumb : ""
+        var options: [MediaOption] = []
+        var durationSec = 0
+
+        // 1. Reddit Video (DASH MPD + fallback_url)
+        let secureMedia = (postData["secure_media"] as? [String: Any]) ?? (postData["media"] as? [String: Any])
+        if let redditVideo = secureMedia?["reddit_video"] as? [String: Any] {
+            durationSec = parseDurationSeconds(redditVideo["duration"])
+            let isGif = (redditVideo["is_gif"] as? Bool) ?? false
+            let fallbackUrl = sanitizeCandidateUrl(redditVideo["fallback_url"] as? String ?? "")
+            let dashUrl = sanitizeCandidateUrl(redditVideo["dash_url"] as? String ?? "")
+
+            var dashAudioUrl: String? = nil
+            var dashVideoReps: [(url: String, height: Int, bandwidth: Int)] = []
+
+            if !dashUrl.isEmpty, let (mpdXml, _) = await fetchText(url: dashUrl, headers: apiHeaders) {
+                let dashBaseDir: String = {
+                    if let lastSlash = dashUrl.lastIndex(of: "/") {
+                        return String(dashUrl[...lastSlash])
+                    }
+                    return ""
+                }()
+                func resolveMpdBase(_ rel: String) -> String {
+                    let cleanRel = sanitizeCandidateUrl(rel)
+                    if cleanRel.lowercased().hasPrefix("http") { return cleanRel }
+                    let trimmedRel = cleanRel.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    return dashBaseDir.isEmpty ? cleanRel : "\(dashBaseDir)\(trimmedRel)"
+                }
+
+                let adaptationMatches = regexMatches(
+                    pattern: #"<AdaptationSet\b([^>]*)>([\s\S]*?)</AdaptationSet>"#,
+                    in: mpdXml,
+                    options: [.caseInsensitive]
+                )
+                for setMatch in adaptationMatches {
+                    let attrs = (setMatch.group(1) ?? "").lowercased()
+                    let body = setMatch.group(2) ?? ""
+                    let isAudioSet = attrs.contains("audio")
+                    let repMatches = regexMatches(
+                        pattern: #"<Representation\b([^>]*)>([\s\S]*?)</Representation>"#,
+                        in: body,
+                        options: [.caseInsensitive]
+                    )
+                    for repMatch in repMatches {
+                        let repAttrs = repMatch.group(1) ?? ""
+                        let repBody = repMatch.group(2) ?? ""
+                        guard let rawBase = firstRegexMatch(
+                            pattern: #"<BaseURL[^>]*>([^<]+)</BaseURL>"#,
+                            in: repBody,
+                            options: [.caseInsensitive]
+                        )?.group(1) else { continue }
+                        let resolvedBase = resolveMpdBase(rawBase)
+                        let bw = Int(firstRegexMatch(pattern: #"bandwidth\s*=\s*["'](\d+)["']"#, in: repAttrs, options: [.caseInsensitive])?.group(1) ?? "0") ?? 0
+                        let height = Int(firstRegexMatch(pattern: #"height\s*=\s*["'](\d+)["']"#, in: repAttrs, options: [.caseInsensitive])?.group(1) ?? "0") ?? 0
+
+                        if isAudioSet || repAttrs.lowercased().contains("mp4a") {
+                            if dashAudioUrl == nil || bw > 0 {
+                                dashAudioUrl = resolvedBase
+                            }
+                        } else if !resolvedBase.isEmpty {
+                            dashVideoReps.append((url: resolvedBase, height: height, bandwidth: bw))
+                        }
+                    }
+                }
+            }
+
+            let effectiveAudio = isGif ? nil : dashAudioUrl
+            dashVideoReps.sort {
+                if $0.height != $1.height { return $0.height > $1.height }
+                return $0.bandwidth > $1.bandwidth
+            }
+
+            var seenVideoUrls = Set<String>()
+            for (idx, rep) in dashVideoReps.enumerated() {
+                guard seenVideoUrls.insert(rep.url).inserted else { continue }
+                let label = rep.height >= 1080
+                    ? "Full HD \(rep.height)p (MP4)"
+                    : (rep.height > 0 ? "Video \(rep.height)p (MP4)" : "Video HD #\(idx + 1) (MP4)")
+                options.append(
+                    MediaOption(
+                        url: rep.url,
+                        qualityLabel: label,
+                        fileExtension: "mp4",
+                        mediaType: .video,
+                        isHighestQuality: idx == 0,
+                        isNoWatermark: true,
+                        customHeaders: mediaHeaders,
+                        audioUrl: effectiveAudio
+                    )
+                )
+            }
+
+            if !fallbackUrl.isEmpty && seenVideoUrls.insert(fallbackUrl).inserted {
+                let heightMatch = firstRegexMatch(pattern: #"DASH_(\d+)"#, in: fallbackUrl)?.group(1)
+                let qLabel = heightMatch.map { "Video \($0)p (MP4)" } ?? "Video HD (MP4)"
+                options.append(
+                    MediaOption(
+                        url: fallbackUrl,
+                        qualityLabel: qLabel,
+                        fileExtension: "mp4",
+                        mediaType: .video,
+                        isHighestQuality: dashVideoReps.isEmpty,
+                        isNoWatermark: true,
+                        customHeaders: mediaHeaders,
+                        audioUrl: effectiveAudio
+                    )
+                )
+            }
+
+            if let audioOnly = effectiveAudio, !audioOnly.isEmpty {
+                options.append(
+                    MediaOption(
+                        url: audioOnly,
+                        qualityLabel: "Âm thanh gốc (M4A)",
+                        fileExtension: "m4a",
+                        mediaType: .audio,
+                        isHighestQuality: false,
+                        isNoWatermark: true,
+                        customHeaders: mediaHeaders
+                    )
+                )
+            }
+        }
+
+        // 2. Reddit Image Gallery
+        if options.isEmpty,
+           (postData["is_gallery"] as? Bool) == true,
+           let galleryData = postData["gallery_data"] as? [String: Any],
+           let items = galleryData["items"] as? [[String: Any]],
+           let mediaMetadata = postData["media_metadata"] as? [String: Any] {
+            for (idx, item) in items.enumerated() {
+                guard let mediaId = item["media_id"] as? String,
+                      let meta = mediaMetadata[mediaId] as? [String: Any],
+                      let source = meta["s"] as? [String: Any] else { continue }
+                let rawImg = (source["u"] as? String) ?? (source["gif"] as? String) ?? ""
+                let cleaned = sanitizeCandidateUrl(rawImg)
+                guard cleaned.lowercased().hasPrefix("http") else { continue }
+                let mime = (meta["m"] as? String ?? "").lowercased()
+                let ext = mime.contains("png") ? "png" : (mime.contains("webp") ? "webp" : "jpg")
+                options.append(
+                    MediaOption(
+                        url: cleaned,
+                        qualityLabel: "Ảnh Slide #\(idx + 1)",
+                        fileExtension: ext,
+                        mediaType: .image,
+                        isHighestQuality: idx == 0,
+                        isNoWatermark: true,
+                        customHeaders: mediaHeaders
+                    )
+                )
+            }
+        }
+
+        // 3. Single Reddit Image
+        if options.isEmpty {
+            let destUrl = sanitizeCandidateUrl((postData["url_overridden_by_dest"] as? String) ?? (postData["url"] as? String) ?? "")
+            let postHint = (postData["post_hint"] as? String ?? "").lowercased()
+            let lowerDest = destUrl.lowercased()
+            let isDirectImage = postHint == "image" ||
+                lowerDest.contains(".jpg") || lowerDest.contains(".jpeg") ||
+                lowerDest.contains(".png") || lowerDest.contains(".webp")
+            if isDirectImage && lowerDest.hasPrefix("http") {
+                let ext = lowerDest.contains(".png") ? "png" : (lowerDest.contains(".webp") ? "webp" : "jpg")
+                options.append(
+                    MediaOption(
+                        url: destUrl,
+                        qualityLabel: "Ảnh gốc HD (Original)",
+                        fileExtension: ext,
+                        mediaType: .image,
+                        isHighestQuality: true,
+                        isNoWatermark: true,
+                        customHeaders: mediaHeaders
+                    )
+                )
+            }
+        }
+
+        guard !options.isEmpty else { return nil }
+
+        return ExtractedMediaInfo(
+            originalUrl: originalInput,
+            platform: .reddit,
+            title: title,
+            author: author,
+            thumbnailUrl: firstNonEmpty(thumbUrl, options.first(where: { $0.mediaType == .image })?.url ?? ""),
+            durationSeconds: durationSec,
+            options: options
+        )
+    }
+
+    private func extractDouyinDirect(originalInput: String, cleanUrl: String) async -> ExtractedMediaInfo? {
+        var resolvedUrl = cleanUrl
+        if cleanUrl.lowercased().contains("v.douyin.com") || cleanUrl.lowercased().contains("iesdouyin.com") {
+            resolvedUrl = await resolveRedirectUrl(cleanUrl, userAgent: Self.mobileSafariUA)
+        }
+
+        let awemeId = firstNonEmpty(
+            firstRegexMatch(pattern: #"/(?:video|note)/(\d+)"#, in: resolvedUrl)?.group(1) ?? "",
+            firstRegexMatch(pattern: #"modal_id=(\d+)"#, in: resolvedUrl)?.group(1) ?? "",
+            firstRegexMatch(pattern: #"share/video/(\d+)"#, in: resolvedUrl)?.group(1) ?? "",
+            firstRegexMatch(pattern: #"/(?:video|note)/(\d+)"#, in: cleanUrl)?.group(1) ?? ""
+        )
+
+        let cookie = AuthCookieStore.shared.getEffectiveCookie(for: .douyin, targetUrl: resolvedUrl)
+        let customHeaders = buildMediaHeaders(for: .douyin, cookie: cookie, userAgent: Self.mobileSafariUA)
+
+        if !awemeId.isEmpty {
+            var shareHeaders: [String: String] = [
+                "User-Agent": Self.mobileSafariUA,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"
+            ]
+            if !cookie.isEmpty {
+                shareHeaders["Cookie"] = cookie
+            }
+            if let (html, _) = await fetchText(
+                url: "https://www.iesdouyin.com/share/video/\(awemeId)/",
+                headers: shareHeaders
+            ),
+               let routerMatch = firstRegexMatch(
+                   pattern: #"window\._ROUTER_DATA\s*=\s*(\{[\s\S]*?\})\s*</script>"#,
+                   in: html
+               ),
+               let routerJsonStr = routerMatch.group(1),
+               let routerData = routerJsonStr.data(using: .utf8),
+               let routerRoot = (try? JSONSerialization.jsonObject(with: routerData)) as? [String: Any],
+               let item = findDouyinItem(in: routerRoot) {
+
+                let desc = (item["desc"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let title = desc.isEmpty ? "Douyin #\(awemeId)" : desc
+                let authorObj = item["author"] as? [String: Any]
+                let author = firstNonEmpty(authorObj?["nickname"] as? String ?? "", "Douyin Creator")
+
+                let videoObj = item["video"] as? [String: Any]
+                let coverList = (videoObj?["cover"] as? [String: Any])?["url_list"] as? [String] ?? []
+                let coverUrl = sanitizeCandidateUrl(coverList.first ?? "")
+                let durationMs = (videoObj?["duration"] as? Int) ?? 0
+                let durationSec = durationMs > 1000 ? durationMs / 1000 : durationMs
+
+                var options: [MediaOption] = []
+
+                // Photo carousel (`images`)
+                if let images = item["images"] as? [[String: Any]], !images.isEmpty {
+                    for (idx, imgDict) in images.enumerated() {
+                        let urlList = imgDict["url_list"] as? [String] ?? []
+                        if let rawImg = urlList.first {
+                            let cleaned = sanitizeCandidateUrl(rawImg)
+                            if cleaned.lowercased().hasPrefix("http") {
+                                options.append(
+                                    MediaOption(
+                                        url: cleaned,
+                                        qualityLabel: "Ảnh Slide #\(idx + 1)",
+                                        fileExtension: "jpg",
+                                        mediaType: .image,
+                                        isHighestQuality: idx == 0,
+                                        isNoWatermark: true,
+                                        customHeaders: customHeaders
+                                    )
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    let playUrls = (videoObj?["play_addr"] as? [String: Any])?["url_list"] as? [String] ?? []
+                    var seenPlay = Set<String>()
+                    for (idx, rawPlay) in playUrls.enumerated() {
+                        let noWm = sanitizeCandidateUrl(rawPlay).replacingOccurrences(of: "playwm", with: "play")
+                        if noWm.lowercased().hasPrefix("http") && seenPlay.insert(noWm).inserted {
+                            options.append(
+                                MediaOption(
+                                    url: noWm,
+                                    qualityLabel: idx == 0 ? "Full HD 1080p (Không Logo)" : "HD #\(idx + 1) (Không Logo)",
+                                    fileExtension: "mp4",
+                                    mediaType: .video,
+                                    isHighestQuality: idx == 0,
+                                    isNoWatermark: true,
+                                    customHeaders: customHeaders
+                                )
+                            )
+                        }
+                    }
+                }
+
+                let musicObj = item["music"] as? [String: Any]
+                let musicUrls = (musicObj?["play_url"] as? [String: Any])?["url_list"] as? [String] ?? []
+                if let rawMusic = musicUrls.first {
+                    let musicUrl = sanitizeCandidateUrl(rawMusic)
+                    if musicUrl.lowercased().hasPrefix("http") {
+                        options.append(
+                            MediaOption(
+                                url: musicUrl,
+                                qualityLabel: "Nhạc nền gốc (MP3)",
+                                fileExtension: "mp3",
+                                mediaType: .audio,
+                                isHighestQuality: false,
+                                isNoWatermark: true,
+                                customHeaders: customHeaders
+                            )
+                        )
+                    }
+                }
+
+                if !coverUrl.isEmpty && !options.isEmpty && options.allSatisfy({ $0.mediaType != .image }) {
+                    options.append(
+                        MediaOption(
+                            url: coverUrl,
+                            qualityLabel: "Ảnh bìa (Cover)",
+                            fileExtension: "jpg",
+                            mediaType: .image,
+                            isHighestQuality: false,
+                            isNoWatermark: true,
+                            customHeaders: customHeaders
+                        )
+                    )
+                }
+
+                if !options.isEmpty {
+                    return ExtractedMediaInfo(
+                        originalUrl: originalInput,
+                        platform: .douyin,
+                        title: title,
+                        author: author,
+                        thumbnailUrl: coverUrl,
+                        durationSeconds: durationSec,
+                        options: options
+                    )
+                }
+            }
+        }
+
+        // Fallback to TikWM API with .douyin platform
+        return await extractTikTokDirect(originalInput: originalInput, cleanUrl: resolvedUrl, targetPlatform: .douyin)
+    }
+
+    private func findDouyinItem(in node: Any) -> [String: Any]? {
+        if let dict = node as? [String: Any] {
+            if let videoInfoRes = dict["videoInfoRes"] as? [String: Any],
+               let itemList = videoInfoRes["item_list"] as? [[String: Any]],
+               let first = itemList.first {
+                return first
+            }
+            for (_, val) in dict {
+                if let found = findDouyinItem(in: val) {
+                    return found
+                }
+            }
+        } else if let arr = node as? [Any] {
+            for elem in arr {
+                if let found = findDouyinItem(in: elem) {
+                    return found
+                }
+            }
+        }
+        return nil
+    }
+
+    private func extractYouTubeDirect(originalInput: String, cleanUrl: String) async -> ExtractedMediaInfo? {
+        let videoId = firstNonEmpty(
+            firstRegexMatch(pattern: #"/shorts/([A-Za-z0-9_-]{11})"#, in: cleanUrl)?.group(1) ?? "",
+            firstRegexMatch(pattern: #"youtu\.be/([A-Za-z0-9_-]{11})"#, in: cleanUrl)?.group(1) ?? "",
+            firstRegexMatch(pattern: #"[?&]v=([A-Za-z0-9_-]{11})"#, in: cleanUrl)?.group(1) ?? "",
+            firstRegexMatch(pattern: #"/(?:live|embed)/([A-Za-z0-9_-]{11})"#, in: cleanUrl)?.group(1) ?? ""
+        )
+        guard videoId.count == 11 else { return nil }
+
+        let payload: [String: Any] = [
+            "videoId": videoId,
+            "context": [
+                "client": [
+                    "clientName": "IOS",
+                    "clientVersion": "19.29.1",
+                    "deviceMake": "Apple",
+                    "deviceModel": "iPhone16,2",
+                    "hl": "en",
+                    "gl": "US"
+                ]
+            ]
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+
+        let cookie = AuthCookieStore.shared.getEffectiveCookie(for: .youtube, targetUrl: cleanUrl)
+        let iosYoutubeUA = "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"
+        var headers: [String: String] = [
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": iosYoutubeUA,
+            "X-YouTube-Client-Name": "5",
+            "X-YouTube-Client-Version": "19.29.1"
+        ]
+        if !cookie.isEmpty {
+            headers["Cookie"] = cookie
+        }
+
+        guard let (respStr, _) = await fetchText(
+            url: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            method: "POST",
+            headers: headers,
+            body: bodyData
+        ),
+              let respData = respStr.data(using: .utf8),
+              let root = (try? JSONSerialization.jsonObject(with: respData)) as? [String: Any],
+              let streamingData = root["streamingData"] as? [String: Any] else {
+            return nil
+        }
+
+        let videoDetails = root["videoDetails"] as? [String: Any]
+        let title = firstNonEmpty(videoDetails?["title"] as? String ?? "", "YouTube Video")
+        let author = firstNonEmpty(videoDetails?["author"] as? String ?? "", "YouTube")
+        let durationSec = parseDurationSeconds(videoDetails?["lengthSeconds"])
+        let thumbList = ((videoDetails?["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]]) ?? []
+        let thumbUrl = sanitizeCandidateUrl(thumbList.last?["url"] as? String ?? "")
+
+        let mediaHeaders: [String: String] = ["User-Agent": iosYoutubeUA]
+        var options: [MediaOption] = []
+
+        // Find best audio/mp4 adaptive format for muxing 1080p/720p adaptive video
+        let adaptiveFormats = (streamingData["adaptiveFormats"] as? [[String: Any]]) ?? []
+        var bestAudioUrl: String? = nil
+        var bestAudioBitrate = -1
+        for fmt in adaptiveFormats {
+            let mime = (fmt["mimeType"] as? String ?? "").lowercased()
+            guard mime.contains("audio/mp4"),
+                  let rawUrl = (fmt["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  rawUrl.lowercased().hasPrefix("http") else {
+                continue
+            }
+            let bitrate = (fmt["bitrate"] as? Int) ?? 0
+            if bitrate > bestAudioBitrate {
+                bestAudioBitrate = bitrate
+                bestAudioUrl = rawUrl
+            }
+        }
+
+        // Adaptive MP4 video formats (prefer avc1 for native iOS compatibility)
+        var adaptiveVideos: [(url: String, height: Int, bitrate: Int, label: String)] = []
+        for fmt in adaptiveFormats {
+            let mime = (fmt["mimeType"] as? String ?? "").lowercased()
+            guard mime.contains("video/mp4"),
+                  let rawUrl = (fmt["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  rawUrl.lowercased().hasPrefix("http") else {
+                continue
+            }
+            let height = (fmt["height"] as? Int) ?? 0
+            guard height >= 360 else { continue }
+            let isAvc = mime.contains("avc1")
+            let bitrate = ((fmt["bitrate"] as? Int) ?? 0) + (isAvc ? 1_000_000_000 : 0)
+            let qLabel = (fmt["qualityLabel"] as? String) ?? "\(height)p"
+            let finalLabel = height >= 1080 ? "Full HD \(qLabel) (MP4)" : "Video \(qLabel) (MP4)"
+            adaptiveVideos.append((url: rawUrl, height: height, bitrate: bitrate, label: finalLabel))
+        }
+        adaptiveVideos.sort {
+            if $0.height != $1.height { return $0.height > $1.height }
+            return $0.bitrate > $1.bitrate
+        }
+
+        var seenHeights = Set<Int>()
+        for vid in adaptiveVideos {
+            guard seenHeights.insert(vid.height).inserted else { continue }
+            options.append(
+                MediaOption(
+                    url: vid.url,
+                    qualityLabel: vid.label,
+                    fileExtension: "mp4",
+                    mediaType: .video,
+                    isHighestQuality: options.isEmpty,
+                    isNoWatermark: true,
+                    customHeaders: mediaHeaders,
+                    audioUrl: bestAudioUrl
+                )
+            )
+        }
+
+        // Progressive MP4 formats (video+audio muxed)
+        let progressiveFormats = (streamingData["formats"] as? [[String: Any]]) ?? []
+        for fmt in progressiveFormats.reversed() {
+            let mime = (fmt["mimeType"] as? String ?? "").lowercased()
+            guard mime.contains("video/mp4"),
+                  let rawUrl = (fmt["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  rawUrl.lowercased().hasPrefix("http") else {
+                continue
+            }
+            let height = (fmt["height"] as? Int) ?? 0
+            let qLabel = (fmt["qualityLabel"] as? String) ?? (height > 0 ? "\(height)p" : "HD")
+            options.append(
+                MediaOption(
+                    url: rawUrl,
+                    qualityLabel: "Video \(qLabel) (MP4 Trực tiếp)",
+                    fileExtension: "mp4",
+                    mediaType: .video,
+                    isHighestQuality: options.isEmpty,
+                    isNoWatermark: true,
+                    customHeaders: mediaHeaders
+                )
+            )
+        }
+
+        if let audioUrl = bestAudioUrl {
+            options.append(
+                MediaOption(
+                    url: audioUrl,
+                    qualityLabel: "Âm thanh gốc (M4A)",
+                    fileExtension: "m4a",
+                    mediaType: .audio,
+                    isHighestQuality: false,
+                    isNoWatermark: true,
+                    customHeaders: mediaHeaders
+                )
+            )
+        }
+
+        guard !options.isEmpty else { return nil }
+
+        return ExtractedMediaInfo(
+            originalUrl: originalInput,
+            platform: .youtube,
+            title: title,
+            author: author,
+            thumbnailUrl: thumbUrl,
+            durationSeconds: durationSec,
+            options: options
+        )
     }
 
     // MARK: - X (Twitter) Direct Extractor
@@ -1346,9 +2095,13 @@ final class MultiPlatformExtractor {
 
     // MARK: - TikTok Direct Extractor
 
-    private func extractTikTokDirect(originalInput: String, cleanUrl: String) async -> ExtractedMediaInfo? {
-        let cookie = AuthCookieStore.shared.getEffectiveCookie(for: .tiktok, targetUrl: cleanUrl)
-        let customHeaders = buildMediaHeaders(for: .tiktok, cookie: cookie)
+    private func extractTikTokDirect(
+        originalInput: String,
+        cleanUrl: String,
+        targetPlatform: SocialPlatform = .tiktok
+    ) async -> ExtractedMediaInfo? {
+        let cookie = AuthCookieStore.shared.getEffectiveCookie(for: targetPlatform, targetUrl: cleanUrl)
+        let customHeaders = buildMediaHeaders(for: targetPlatform, cookie: cookie)
 
         var headers: [String: String] = [
             "User-Agent": Self.desktopChromeUA,
@@ -1511,7 +2264,7 @@ final class MultiPlatformExtractor {
             if !options.isEmpty {
                 return ExtractedMediaInfo(
                     originalUrl: originalInput,
-                    platform: .tiktok,
+                    platform: targetPlatform,
                     title: title,
                     author: author,
                     thumbnailUrl: coverUrl,
@@ -1519,6 +2272,10 @@ final class MultiPlatformExtractor {
                     options: options
                 )
             }
+        }
+
+        if targetPlatform == .douyin {
+            return nil
         }
 
         // Direct TikTok HTML `playAddr`/`downloadAddr` fallback with Cookie
@@ -4491,6 +5248,10 @@ final class MultiPlatformExtractor {
         case .facebook: return "https://www.facebook.com/"
         case .instagram: return "https://www.instagram.com/"
         case .tiktok: return "https://www.tiktok.com/"
+        case .douyin: return "https://www.douyin.com/"
+        case .youtube: return "https://www.youtube.com/"
+        case .pinterest: return "https://www.pinterest.com/"
+        case .reddit: return "https://www.reddit.com/"
         case .xTwitter: return "https://x.com/"
         case .threads: return "https://www.threads.net/"
         case .unknown: return "https://www.google.com/"
@@ -4502,6 +5263,10 @@ final class MultiPlatformExtractor {
         case .facebook: return "https://www.facebook.com"
         case .instagram: return "https://www.instagram.com"
         case .tiktok: return "https://www.tiktok.com"
+        case .douyin: return "https://www.douyin.com"
+        case .youtube: return "https://www.youtube.com"
+        case .pinterest: return "https://www.pinterest.com"
+        case .reddit: return "https://www.reddit.com"
         case .xTwitter: return "https://x.com"
         case .threads: return "https://www.threads.net"
         case .unknown: return "https://www.google.com"

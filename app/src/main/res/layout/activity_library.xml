@@ -66,6 +66,26 @@
                     android:textSize="12sp" />
             </LinearLayout>
 
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnVaultToggle"
+                style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:layout_marginEnd="6dp"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:text="🔒 Kho kín"
+                android:textAllCaps="false"
+                android:textColor="#FDE68A"
+                android:textSize="11sp"
+                android:textStyle="bold"
+                app:cornerRadius="18dp"
+                app:strokeColor="#66FBBF24"
+                app:strokeWidth="1dp" />
+
             <TextView
                 android:id="@+id/tvFileCountBadge"
                 android:layout_width="wrap_content"
@@ -93,6 +113,23 @@
             android:paddingTop="10dp"
             android:paddingEnd="12dp"
             android:paddingBottom="10dp">
+
+            <EditText
+                android:id="@+id/etSearchLibrary"
+                android:layout_width="match_parent"
+                android:layout_height="40dp"
+                android:layout_marginBottom="8dp"
+                android:background="@drawable/bg_liquid_glass_input"
+                android:hint="🔍 Tìm kiếm theo tên tệp hoặc nền tảng..."
+                android:imeOptions="actionSearch"
+                android:inputType="text"
+                android:maxLines="1"
+                android:paddingStart="14dp"
+                android:paddingEnd="14dp"
+                android:singleLine="true"
+                android:textColor="#F8FAFC"
+                android:textColorHint="#94A3B8"
+                android:textSize="13sp" />
 
             <!-- MediaType Filter Row -->
             <HorizontalScrollView
@@ -232,6 +269,50 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="Threads"
+                        android:textColor="#F8FAFC"
+                        app:chipBackgroundColor="#4D1E293B"
+                        app:chipStrokeColor="#4DFFFFFF"
+                        app:chipStrokeWidth="1dp" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipPlatformYouTube"
+                        style="@style/Widget.MaterialComponents.Chip.Choice"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="YouTube"
+                        android:textColor="#F8FAFC"
+                        app:chipBackgroundColor="#4D1E293B"
+                        app:chipStrokeColor="#4DFFFFFF"
+                        app:chipStrokeWidth="1dp" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipPlatformDouyin"
+                        style="@style/Widget.MaterialComponents.Chip.Choice"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Douyin"
+                        android:textColor="#F8FAFC"
+                        app:chipBackgroundColor="#4D1E293B"
+                        app:chipStrokeColor="#4DFFFFFF"
+                        app:chipStrokeWidth="1dp" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipPlatformPinterest"
+                        style="@style/Widget.MaterialComponents.Chip.Choice"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Pinterest"
+                        android:textColor="#F8FAFC"
+                        app:chipBackgroundColor="#4D1E293B"
+                        app:chipStrokeColor="#4DFFFFFF"
+                        app:chipStrokeWidth="1dp" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chipPlatformReddit"
+                        style="@style/Widget.MaterialComponents.Chip.Choice"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Reddit"
                         android:textColor="#F8FAFC"
                         app:chipBackgroundColor="#4D1E293B"
                         app:chipStrokeColor="#4DFFFFFF"

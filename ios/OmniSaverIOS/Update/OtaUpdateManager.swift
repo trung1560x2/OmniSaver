@@ -50,7 +50,7 @@ struct OtaReleaseInfo: Codable, Equatable, Identifiable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.versionCode = (try? container.decode(Int.self, forKey: .versionCode)) ?? 0
-        self.versionName = (try? container.decode(String.self, forKey: .versionName)) ?? "2.7.2-FullHD"
+        self.versionName = (try? container.decode(String.self, forKey: .versionName)) ?? "2.8.0-FullHD"
         self.apkUrl = (try? container.decode(String.self, forKey: .apkUrl)) ?? ""
         self.ipaUrl = try? container.decodeIfPresent(String.self, forKey: .ipaUrl)
         self.changelog = (try? container.decode(String.self, forKey: .changelog))
@@ -78,15 +78,19 @@ struct OtaCheckResult: Equatable {
 final class OtaUpdateManager: ObservableObject {
     static let shared = OtaUpdateManager()
 
-    static let currentVersionCode: Int = 14
-    static let currentVersionName: String = "2.7.2-FullHD"
+    static let currentVersionCode: Int = Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "16") ?? 16
+    static let currentVersionName: String = {
+        let short = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "2.8.0"
+        return short.isEmpty ? "2.8.0-FullHD" : "\(short)-FullHD"
+    }()
 
     static let defaultManifestUrl =
         "https://raw.githubusercontent.com/trung1560x2/OmniSaver/main/ota-version.json"
     static let fallbackGitHubReleasesApi =
         "https://api.github.com/repos/trung1560x2/OmniSaver/releases/latest"
     static let fallbackIpaDownloadUrl =
-        "https://github.com/trung1560x2/OmniSaver/releases/download/v2.7.2-FullHD/OmniSaver_iOS27_LiquidGlass_v2.7.2_FullHD.ipa"
+        "https://github.com/trung1560x2/OmniSaver/releases/download/v2.8.0-FullHD/OmniSaver_iOS27_LiquidGlass_v2.8.0_FullHD.ipa"
 
     private let defaults = UserDefaults.standard
     private let manifestUrlKey = "omnisaver_ios_ota_manifest_url"
@@ -111,6 +115,15 @@ final class OtaUpdateManager: ObservableObject {
     }
 
     // MARK: - Check for Updates
+
+    func checkUpdatesIfNeededOnForeground() async -> OtaCheckResult? {
+        let lastTs = defaults.double(forKey: lastCheckKey)
+        let nowTs = Date().timeIntervalSince1970
+        guard nowTs - lastTs >= 6 * 3600 else {
+            return nil
+        }
+        return await checkForUpdates()
+    }
 
     func checkForUpdates(customUrlOverride: String? = nil) async -> OtaCheckResult {
         let rawEndpoint = (customUrlOverride ?? getManifestUrl()).trimmingCharacters(in: .whitespacesAndNewlines)

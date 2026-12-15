@@ -10,11 +10,14 @@ import android.media.ThumbnailUtils
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
+import android.text.Editable
+import android.text.TextWatcher
 import android.util.LruCache
 import android.util.Size
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -32,6 +35,7 @@ import com.omnisaver.videodownloader.download.MediaStorageRepository
 import com.omnisaver.videodownloader.model.DownloadedFileItem
 import com.omnisaver.videodownloader.model.MediaType
 import com.omnisaver.videodownloader.model.SocialPlatform
+import com.omnisaver.videodownloader.util.VaultAuthHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -53,11 +57,16 @@ class LibraryActivity : AppCompatActivity() {
     private lateinit var tvEmptyTitle: TextView
     private lateinit var tvFileCountBadge: TextView
     private lateinit var tvLibrarySubtitle: TextView
+    private lateinit var btnVaultToggle: MaterialButton
+    private lateinit var etSearchLibrary: EditText
     private lateinit var chipGroupMediaType: ChipGroup
     private lateinit var chipGroupPlatform: ChipGroup
 
     private var selectedMediaType: MediaType? = null
     private var selectedPlatform: SocialPlatform? = null
+    private var searchQuery: String = ""
+    private var isShowingPrivateVault: Boolean = false
+    private lateinit var vaultAuthHelper: VaultAuthHelper
 
     private val thumbnailCache = object : LruCache<String, Bitmap>(24 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int {
@@ -73,10 +82,19 @@ class LibraryActivity : AppCompatActivity() {
         setContentView(R.layout.activity_library)
 
         mediaStorageRepository = MediaStorageRepository(this)
+        vaultAuthHelper = VaultAuthHelper(this)
 
         bindViews()
         setupFilters()
         refreshFilesList()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (isShowingPrivateVault) {
+            isShowingPrivateVault = false
+            updateVaultHeaderUi()
+        }
     }
 
     override fun onResume() {
@@ -96,19 +114,63 @@ class LibraryActivity : AppCompatActivity() {
         tvEmptyTitle = findViewById(R.id.tvEmptyTitle)
         tvFileCountBadge = findViewById(R.id.tvFileCountBadge)
         tvLibrarySubtitle = findViewById(R.id.tvLibrarySubtitle)
+        btnVaultToggle = findViewById(R.id.btnVaultToggle)
+        etSearchLibrary = findViewById(R.id.etSearchLibrary)
         chipGroupMediaType = findViewById(R.id.chipGroupMediaType)
         chipGroupPlatform = findViewById(R.id.chipGroupPlatform)
 
         btnBack.setOnClickListener { finish() }
+        btnVaultToggle.setOnClickListener { togglePrivateVault() }
 
-        tvLibrarySubtitle.text = "/Download/OmniSaver"
+        updateVaultHeaderUi()
         tvFileCountBadge.background = LiquidGlassHelper.createPlatformGlassPill("#22C55E")
 
         rvDownloadedFiles.layoutManager = LinearLayoutManager(this)
         rvDownloadedFiles.adapter = fileAdapter
     }
 
+    private fun updateVaultHeaderUi() {
+        if (isShowingPrivateVault) {
+            btnVaultToggle.text = "🔓 Đang mở Kho"
+            tvLibrarySubtitle.text = "Kho Bí mật (Đã khóa sinh trắc học)"
+            tvLibrarySubtitle.setTextColor(Color.parseColor("#FBBF24"))
+        } else {
+            btnVaultToggle.text = "🔒 Kho kín"
+            tvLibrarySubtitle.text = "/Download/OmniSaver"
+            tvLibrarySubtitle.setTextColor(Color.parseColor("#7DD3FC"))
+        }
+    }
+
+    private fun togglePrivateVault() {
+        if (isShowingPrivateVault) {
+            isShowingPrivateVault = false
+            updateVaultHeaderUi()
+            refreshFilesList()
+            return
+        }
+        vaultAuthHelper.authenticate(
+            activity = this,
+            onSuccess = {
+                isShowingPrivateVault = true
+                updateVaultHeaderUi()
+                refreshFilesList()
+            },
+            onFailure = { msg ->
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
     private fun setupFilters() {
+        etSearchLibrary.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                searchQuery = s?.toString().orEmpty()
+                refreshFilesList()
+            }
+        })
+
         chipGroupMediaType.setOnCheckedStateChangeListener { _, checkedIds ->
             val checkedId = checkedIds.firstOrNull() ?: R.id.chipTypeAll
             selectedMediaType = when (checkedId) {
@@ -128,6 +190,10 @@ class LibraryActivity : AppCompatActivity() {
                 R.id.chipPlatformInstagram -> SocialPlatform.INSTAGRAM
                 R.id.chipPlatformTikTok -> SocialPlatform.TIKTOK
                 R.id.chipPlatformThreads -> SocialPlatform.THREADS
+                R.id.chipPlatformYouTube -> SocialPlatform.YOUTUBE
+                R.id.chipPlatformDouyin -> SocialPlatform.DOUYIN
+                R.id.chipPlatformPinterest -> SocialPlatform.PINTEREST
+                R.id.chipPlatformReddit -> SocialPlatform.REDDIT
                 else -> null
             }
             refreshFilesList()
@@ -139,7 +205,9 @@ class LibraryActivity : AppCompatActivity() {
             val files = withContext(Dispatchers.IO) {
                 mediaStorageRepository.listDownloadedFiles(
                     platformFilter = selectedPlatform,
-                    typeFilter = selectedMediaType
+                    typeFilter = selectedMediaType,
+                    query = searchQuery,
+                    fromPrivateVault = isShowingPrivateVault
                 )
             }
 
@@ -149,10 +217,13 @@ class LibraryActivity : AppCompatActivity() {
             if (files.isEmpty()) {
                 rvDownloadedFiles.visibility = View.GONE
                 layoutEmptyState.visibility = View.VISIBLE
-                tvEmptyTitle.text = if (selectedMediaType != null || selectedPlatform != null) {
-                    "Không có tệp nào khớp bộ lọc hiện tại"
-                } else {
-                    "Thư viện trống — Chưa có tệp nào được tải về"
+                tvEmptyTitle.text = when {
+                    isShowingPrivateVault && searchQuery.isBlank() && selectedMediaType == null && selectedPlatform == null ->
+                        "Kho Bí mật chưa có tệp nào"
+                    selectedMediaType != null || selectedPlatform != null || searchQuery.isNotBlank() ->
+                        "Không có tệp nào khớp tìm kiếm / bộ lọc"
+                    else ->
+                        "Thư viện trống — Chưa có tệp nào được tải về"
                 }
             } else {
                 rvDownloadedFiles.visibility = View.VISIBLE
@@ -378,8 +449,21 @@ class LibraryActivity : AppCompatActivity() {
 
             holder.cardDownloadedFile.setOnClickListener { openInPlayer(item) }
             holder.btnPlayFile.setOnClickListener { openInPlayer(item) }
+            holder.btnShareFile.text = if (isShowingPrivateVault) "Công khai" else "Chia sẻ"
             holder.btnShareFile.setOnClickListener {
-                mediaStorageRepository.shareFile(this@LibraryActivity, item)
+                if (isShowingPrivateVault) {
+                    val moved = mediaStorageRepository.moveOutOfVaultToPublic(item)
+                    if (moved != null) {
+                        Toast.makeText(
+                            this@LibraryActivity,
+                            "Đã đưa tệp ra Thư viện Công khai!",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        refreshFilesList()
+                    }
+                } else {
+                    mediaStorageRepository.shareFile(this@LibraryActivity, item)
+                }
             }
             holder.btnDeleteFile.setOnClickListener {
                 confirmAndDeleteFile(item)

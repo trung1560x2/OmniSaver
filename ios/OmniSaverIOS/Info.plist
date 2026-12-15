@@ -17,9 +17,22 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>2.7.3</string>
+	<string>2.8.0</string>
 	<key>CFBundleVersion</key>
-	<string>15</string>
+	<string>16</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>com.omnisaver.videodownloader.ios</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>omnisaver</string>
+			</array>
+		</dict>
+	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
@@ -35,6 +48,8 @@
 	<string>OmniSaver cần quyền lưu video Full HD 1080p và ảnh vào Thư viện Ảnh của bạn.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>OmniSaver cần quyền truy cập Thư viện Ảnh để lưu các video đã tải về máy.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>OmniSaver sử dụng Face ID / Touch ID để bảo vệ Kho Bí mật của bạn.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

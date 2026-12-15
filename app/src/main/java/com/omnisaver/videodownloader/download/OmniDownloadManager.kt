@@ -121,9 +121,17 @@ class OmniDownloadManager(private val context: Context) {
         return "${mediaInfo.platform.folderName}_${sanitizedTitle}_${sanitizedQuality}_${streamToken}.$extension"
     }
 
-    fun getTargetFile(mediaInfo: ExtractedMediaInfo, fileName: String): File {
-        val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        val targetFile = File(publicDownloads, "OmniSaver/${mediaInfo.platform.folderName}/$fileName")
+    fun getTargetFile(
+        mediaInfo: ExtractedMediaInfo,
+        fileName: String,
+        saveToPrivateVault: Boolean = false
+    ): File {
+        val rootDir = if (saveToPrivateVault) {
+            File(context.filesDir, "PrivateVault")
+        } else {
+            File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "OmniSaver")
+        }
+        val targetFile = File(rootDir, "${mediaInfo.platform.folderName}/$fileName")
         targetFile.parentFile?.mkdirs()
         return targetFile
     }
@@ -131,12 +139,13 @@ class OmniDownloadManager(private val context: Context) {
     fun enqueueDownload(
         mediaInfo: ExtractedMediaInfo,
         option: MediaOption,
-        fileName: String = buildFileName(mediaInfo, option)
+        fileName: String = buildFileName(mediaInfo, option),
+        saveToPrivateVault: Boolean = false
     ): Long {
-        getTargetFile(mediaInfo, fileName)
+        getTargetFile(mediaInfo, fileName, saveToPrivateVault)
 
-        // If this is a DASH Full HD Video + Audio pair, handle downloading & muxing directly in observeDownloadProgress
-        if (!option.audioUrl.isNullOrBlank() && option.mediaType == MediaType.VIDEO) {
+        // Route Private Vault downloads and DASH Full HD Video+Audio pairs through our OkHttp retry pipeline
+        if (saveToPrivateVault || (!option.audioUrl.isNullOrBlank() && option.mediaType == MediaType.VIDEO)) {
             return -System.currentTimeMillis()
         }
 
@@ -176,15 +185,43 @@ class OmniDownloadManager(private val context: Context) {
         return downloadManager.enqueue(request)
     }
 
+    private suspend fun executeRequestWithRetry(
+        request: Request,
+        maxAttempts: Int = 3
+    ): okhttp3.Response {
+        var lastError: Exception? = null
+        for (attempt in 1..maxAttempts) {
+            try {
+                val resp = httpClient.newCall(request).execute()
+                if (resp.isSuccessful) {
+                    return resp
+                }
+                val code = resp.code
+                val retryable = code == 429 || code in 500..599
+                resp.close()
+                if (!retryable || attempt == maxAttempts) {
+                    throw IllegalStateException("Máy chủ trả về mã lỗi HTTP $code")
+                }
+            } catch (e: Exception) {
+                lastError = e
+                if (attempt == maxAttempts) break
+            }
+            delay(1500L * attempt)
+        }
+        throw lastError ?: IllegalStateException("Kết nối mạng bị gián đoạn sau $maxAttempts lần thử.")
+    }
+
     fun observeDownloadProgress(
         downloadId: Long,
         mediaInfo: ExtractedMediaInfo,
         option: MediaOption,
-        fileName: String
+        fileName: String,
+        saveToPrivateVault: Boolean = false
     ): Flow<DownloadProgressState> = flow {
-        // DASH Video + Audio Muxing Pipeline (1080p / 720p Full HD with sound)
-        if (downloadId < 0L || (!option.audioUrl.isNullOrBlank() && option.mediaType == MediaType.VIDEO)) {
-            val targetFile = getTargetFile(mediaInfo, fileName)
+        // Direct OkHttp Pipeline with Auto-Retry: handles both DASH Video+Audio Muxing & Private Vault streams
+        if (downloadId < 0L || saveToPrivateVault || (!option.audioUrl.isNullOrBlank() && option.mediaType == MediaType.VIDEO)) {
+            val targetFile = getTargetFile(mediaInfo, fileName, saveToPrivateVault)
+            val isDashPair = !option.audioUrl.isNullOrBlank() && option.mediaType == MediaType.VIDEO
             val cacheDir = File(context.externalCacheDir ?: context.cacheDir, "dash_mux")
             if (!cacheDir.exists()) cacheDir.mkdirs()
 
@@ -193,76 +230,120 @@ class OmniDownloadManager(private val context: Context) {
             val tempAudioFile = File(cacheDir, "dash_audio_$ts.m4a")
 
             try {
-                var videoTotalBytes = 0L
-                var videoDownloaded = 0L
-
-                // 1. Download DASH Video track (0% -> 82%)
-                val videoReqBuilder = Request.Builder()
-                    .url(option.url)
-                    .header("User-Agent", DEFAULT_USER_AGENT)
-                    .header("Accept", "*/*")
-                    .header("Origin", mediaInfo.platform.origin)
-                    .header("Referer", mediaInfo.platform.referer)
-                option.customHeaders.forEach { (k, v) -> videoReqBuilder.header(k, v) }
-
-                httpClient.newCall(videoReqBuilder.build()).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        throw IllegalStateException("Không thể tải luồng Video Full HD (HTTP ${resp.code})")
+                if (!isDashPair) {
+                    // Single-stream OkHttp download with auto-retry (used by Private Vault)
+                    val reqBuilder = Request.Builder()
+                        .url(option.url)
+                        .header("User-Agent", DEFAULT_USER_AGENT)
+                        .header(
+                            "Accept",
+                            if (option.mediaType == MediaType.IMAGE) "image/jpeg,image/png,image/*;q=0.9,*/*;q=0.8" else "*/*"
+                        )
+                        .header("Referer", mediaInfo.platform.referer)
+                    if (option.mediaType != MediaType.IMAGE) {
+                        reqBuilder.header("Origin", mediaInfo.platform.origin)
                     }
-                    val body = resp.body ?: throw IllegalStateException("Luồng Video Full HD trống.")
-                    videoTotalBytes = body.contentLength().coerceAtLeast(0L)
+                    option.customHeaders.forEach { (k, v) ->
+                        if (option.mediaType == MediaType.IMAGE && k.equals("Origin", ignoreCase = true)) return@forEach
+                        reqBuilder.header(k, v)
+                    }
 
-                    body.byteStream().use { input ->
-                        FileOutputStream(tempVideoFile).use { output ->
-                            val buf = ByteArray(32 * 1024)
-                            var read: Int
-                            var lastEmitTime = 0L
-                            while (input.read(buf).also { read = it } != -1) {
-                                output.write(buf, 0, read)
-                                videoDownloaded += read
-                                val now = System.currentTimeMillis()
-                                if (now - lastEmitTime >= 180L) {
-                                    lastEmitTime = now
-                                    val pct = if (videoTotalBytes > 0L) {
-                                        ((videoDownloaded * 82L) / videoTotalBytes).toInt().coerceIn(1, 82)
-                                    } else {
-                                        40
+                    executeRequestWithRetry(reqBuilder.build()).use { resp ->
+                        val body = resp.body ?: throw IllegalStateException("Tệp tải xuống rỗng.")
+                        val totalBytes = body.contentLength().coerceAtLeast(0L)
+                        var downloaded = 0L
+                        if (targetFile.exists()) targetFile.delete()
+                        body.byteStream().use { input ->
+                            FileOutputStream(targetFile).use { output ->
+                                val buf = ByteArray(32 * 1024)
+                                var read: Int
+                                var lastEmitTime = 0L
+                                while (input.read(buf).also { read = it } != -1) {
+                                    output.write(buf, 0, read)
+                                    downloaded += read
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastEmitTime >= 180L) {
+                                        lastEmitTime = now
+                                        val pct = if (totalBytes > 0L) ((downloaded * 100L) / totalBytes).toInt().coerceIn(1, 99) else 50
+                                        emit(DownloadProgressState.Running(downloadId, fileName, downloaded, totalBytes, pct))
                                     }
-                                    emit(
-                                        DownloadProgressState.Running(
-                                            downloadId = downloadId,
-                                            fileName = fileName,
-                                            bytesDownloaded = videoDownloaded,
-                                            totalBytes = videoTotalBytes,
-                                            progressPercent = pct
-                                        )
-                                    )
                                 }
+                                output.flush()
                             }
-                            output.flush()
                         }
                     }
-                }
 
-                if (!isValidMp4ContainerFile(tempVideoFile)) {
-                    throw IllegalStateException("Luồng video Story không hợp lệ hoặc Facebook yêu cầu đăng nhập lại qua Trình duyệt Riêng tư.")
-                }
+                    if (option.mediaType == MediaType.VIDEO && !isValidMp4ContainerFile(targetFile)) {
+                        runCatching { targetFile.delete() }
+                        throw IllegalStateException("Tệp video tải về không hợp lệ (có thể cần đăng nhập lại).")
+                    }
+                } else {
+                    var videoTotalBytes = 0L
+                    var videoDownloaded = 0L
 
-                // 2. Download DASH Audio track (82% -> 95%)
-                val audioUrl = option.audioUrl
-                var audioDownloaded = 0L
-                if (!audioUrl.isNullOrBlank()) {
-                    val audioReqBuilder = Request.Builder()
-                        .url(audioUrl)
+                    // 1. Download DASH Video track (0% -> 82%) with retry
+                    val videoReqBuilder = Request.Builder()
+                        .url(option.url)
                         .header("User-Agent", DEFAULT_USER_AGENT)
                         .header("Accept", "*/*")
                         .header("Origin", mediaInfo.platform.origin)
                         .header("Referer", mediaInfo.platform.referer)
-                    option.customHeaders.forEach { (k, v) -> audioReqBuilder.header(k, v) }
+                    option.customHeaders.forEach { (k, v) -> videoReqBuilder.header(k, v) }
 
-                    runCatching {
-                        httpClient.newCall(audioReqBuilder.build()).execute().use { resp ->
-                            if (resp.isSuccessful) {
+                    executeRequestWithRetry(videoReqBuilder.build()).use { resp ->
+                        val body = resp.body ?: throw IllegalStateException("Luồng Video Full HD trống.")
+                        videoTotalBytes = body.contentLength().coerceAtLeast(0L)
+
+                        body.byteStream().use { input ->
+                            FileOutputStream(tempVideoFile).use { output ->
+                                val buf = ByteArray(32 * 1024)
+                                var read: Int
+                                var lastEmitTime = 0L
+                                while (input.read(buf).also { read = it } != -1) {
+                                    output.write(buf, 0, read)
+                                    videoDownloaded += read
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastEmitTime >= 180L) {
+                                        lastEmitTime = now
+                                        val pct = if (videoTotalBytes > 0L) {
+                                            ((videoDownloaded * 82L) / videoTotalBytes).toInt().coerceIn(1, 82)
+                                        } else {
+                                            40
+                                        }
+                                        emit(
+                                            DownloadProgressState.Running(
+                                                downloadId = downloadId,
+                                                fileName = fileName,
+                                                bytesDownloaded = videoDownloaded,
+                                                totalBytes = videoTotalBytes,
+                                                progressPercent = pct
+                                            )
+                                        )
+                                    }
+                                }
+                                output.flush()
+                            }
+                        }
+                    }
+
+                    if (!isValidMp4ContainerFile(tempVideoFile)) {
+                        throw IllegalStateException("Luồng video Story không hợp lệ hoặc Facebook yêu cầu đăng nhập lại qua Trình duyệt Riêng tư.")
+                    }
+
+                    // 2. Download DASH Audio track (82% -> 95%) with retry
+                    val audioUrl = option.audioUrl
+                    var audioDownloaded = 0L
+                    if (!audioUrl.isNullOrBlank()) {
+                        val audioReqBuilder = Request.Builder()
+                            .url(audioUrl)
+                            .header("User-Agent", DEFAULT_USER_AGENT)
+                            .header("Accept", "*/*")
+                            .header("Origin", mediaInfo.platform.origin)
+                            .header("Referer", mediaInfo.platform.referer)
+                        option.customHeaders.forEach { (k, v) -> audioReqBuilder.header(k, v) }
+
+                        runCatching {
+                            executeRequestWithRetry(audioReqBuilder.build()).use { resp ->
                                 val body = resp.body
                                 val audioTotal = body?.contentLength()?.coerceAtLeast(0L) ?: 0L
                                 body?.byteStream()?.use { input ->
@@ -293,48 +374,55 @@ class OmniDownloadManager(private val context: Context) {
                             }
                         }
                     }
-                }
 
-                // 3. Mux Video + Audio into final MP4 (95% -> 100%)
-                emit(
-                    DownloadProgressState.Running(
-                        downloadId = downloadId,
-                        fileName = fileName,
-                        bytesDownloaded = videoDownloaded + audioDownloaded,
-                        totalBytes = videoDownloaded + audioDownloaded,
-                        progressPercent = 96
+                    // 3. Mux Video + Audio into final MP4 (95% -> 100%)
+                    emit(
+                        DownloadProgressState.Running(
+                            downloadId = downloadId,
+                            fileName = fileName,
+                            bytesDownloaded = videoDownloaded + audioDownloaded,
+                            totalBytes = videoDownloaded + audioDownloaded,
+                            progressPercent = 96
+                        )
                     )
-                )
 
-                if (targetFile.exists()) targetFile.delete()
-                val muxSuccess = if (isValidMp4ContainerFile(tempAudioFile)) {
-                    val isoSuccess = runCatching {
-                        muxIsoBmffFragmentedMp4(tempVideoFile, tempAudioFile, targetFile)
-                    }.getOrDefault(false)
-
-                    if (isoSuccess && isValidMp4ContainerFile(targetFile)) {
-                        true
-                    } else {
-                        if (targetFile.exists()) targetFile.delete()
-                        runCatching {
-                            muxDashVideoAndAudio(tempVideoFile, tempAudioFile, targetFile)
-                        }.getOrDefault(false) && isValidMp4ContainerFile(targetFile)
-                    }
-                } else {
-                    false
-                }
-
-                if (!muxSuccess || !targetFile.exists() || targetFile.length() < 1024L) {
                     if (targetFile.exists()) targetFile.delete()
-                    tempVideoFile.copyTo(targetFile, overwrite = true)
+                    val muxSuccess = if (isValidMp4ContainerFile(tempAudioFile)) {
+                        val isoSuccess = runCatching {
+                            muxIsoBmffFragmentedMp4(tempVideoFile, tempAudioFile, targetFile)
+                        }.getOrDefault(false)
+
+                        if (isoSuccess && isValidMp4ContainerFile(targetFile)) {
+                            true
+                        } else {
+                            if (targetFile.exists()) targetFile.delete()
+                            runCatching {
+                                muxDashVideoAndAudio(tempVideoFile, tempAudioFile, targetFile)
+                            }.getOrDefault(false) && isValidMp4ContainerFile(targetFile)
+                        }
+                    } else {
+                        false
+                    }
+
+                    if (!muxSuccess || !targetFile.exists() || targetFile.length() < 1024L) {
+                        if (targetFile.exists()) targetFile.delete()
+                        tempVideoFile.copyTo(targetFile, overwrite = true)
+                    }
                 }
 
-                MediaScannerConnection.scanFile(
-                    context,
-                    arrayOf(targetFile.absolutePath),
-                    null,
-                    null
-                )
+                if (!saveToPrivateVault) {
+                    val resolvedMime = when (option.mediaType) {
+                        MediaType.IMAGE -> if (fileName.endsWith(".png", ignoreCase = true)) "image/png" else "image/jpeg"
+                        MediaType.AUDIO -> if (fileName.endsWith(".m4a", ignoreCase = true)) "audio/mp4" else "audio/mpeg"
+                        MediaType.VIDEO -> "video/mp4"
+                    }
+                    MediaScannerConnection.scanFile(
+                        context,
+                        arrayOf(targetFile.absolutePath),
+                        arrayOf(resolvedMime),
+                        null
+                    )
+                }
 
                 emit(
                     DownloadProgressState.Completed(
@@ -349,7 +437,7 @@ class OmniDownloadManager(private val context: Context) {
                 emit(
                     DownloadProgressState.Failed(
                         downloadId = downloadId,
-                        reason = "Tải xuống Full HD thất bại: ${e.message}"
+                        reason = "Tải xuống thất bại: ${e.message}"
                     )
                 )
             } finally {

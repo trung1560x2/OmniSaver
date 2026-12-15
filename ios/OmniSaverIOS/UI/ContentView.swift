@@ -21,9 +21,13 @@ private struct SharePayloadTarget: Identifiable {
 }
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
+
     @ObservedObject private var cookieStore = AuthCookieStore.shared
     @ObservedObject private var downloadManager = OmniDownloadManager.shared
     @ObservedObject private var otaManager = OtaUpdateManager.shared
+    @ObservedObject private var ledgerStore = DownloadedLedgerStore.shared
+    @ObservedObject private var vaultAuth = VaultAuthManager.shared
 
     @State private var urlInput: String = ""
     @State private var selectedPlatform: SocialPlatform = .facebook
@@ -34,6 +38,14 @@ struct ContentView: View {
     @State private var extractedInfo: ExtractedMediaInfo? = nil
     @State private var selectedOption: MediaOption? = nil
     @State private var checkedOptionIds: Set<String> = []
+
+    @State private var clipboardDetectedUrl: String? = nil
+    @State private var lastCheckedPasteboardChangeCount: Int = -1
+    @State private var lastDismissedClipboardUrl: String = ""
+
+    @State private var showPrivateVaultTab: Bool = false
+    @State private var historySearchText: String = ""
+    @State private var historyMediaFilter: MediaType? = nil
 
     @State private var showPrivateBrowser: Bool = false
     @State private var showSettingsSheet: Bool = false
@@ -55,6 +67,9 @@ struct ContentView: View {
                         otaUpdateBanner(release: otaRelease)
                     }
                     platformQuickBar
+                    if let detectedClipUrl = clipboardDetectedUrl {
+                        clipboardBannerCard(url: detectedClipUrl)
+                    }
                     urlInputCard
 
                     if isExtracting || downloadManager.isDownloading {
@@ -117,8 +132,28 @@ struct ContentView: View {
         .sheet(item: $activeShareTarget) { payload in
             ShareSheet(items: payload.items)
         }
+        .onOpenURL { url in
+            handleIncomingDeepLink(url)
+        }
+        .onChange(of: scenePhase) { newPhase in
+            if newPhase == .active {
+                checkClipboardForSupportedLink()
+                Task {
+                    if let result = await otaManager.checkUpdatesIfNeededOnForeground(),
+                       result.hasUpdate,
+                       let release = result.latestRelease {
+                        await MainActor.run {
+                            self.availableOtaRelease = release
+                        }
+                    }
+                }
+            } else if newPhase == .background {
+                vaultAuth.lockVault()
+            }
+        }
         .onAppear {
             downloadManager.loadHistory()
+            checkClipboardForSupportedLink()
             Task {
                 let result = await otaManager.checkForUpdates()
                 if result.hasUpdate, let release = result.latestRelease {
@@ -426,6 +461,11 @@ struct ContentView: View {
                     Spacer(minLength: 0)
                 }
 
+                // Private Vault destination toggle (compact)
+                if isMultiLinkMode {
+                    privateVaultToggleRow
+                }
+
                 // Primary Extract or Multi-URL Batch Download Button
                 if isMultiLinkMode {
                     LiquidGlassPrimaryButton(
@@ -542,6 +582,16 @@ struct ContentView: View {
                     ) {
                         showPrivateBrowser = true
                     }
+
+                    if !downloadManager.lastFailedBatchItems.isEmpty && !downloadManager.isDownloading {
+                        LiquidGlassPillButton(
+                            title: "Thử lại \(downloadManager.lastFailedBatchItems.count) mục lỗi",
+                            systemImage: "arrow.clockwise.circle.fill",
+                            tintColor: .orange
+                        ) {
+                            retryFailedBatchItems()
+                        }
+                    }
                     Spacer()
                 }
             }
@@ -550,15 +600,100 @@ struct ContentView: View {
 
     private func successBannerCard(message: String) -> some View {
         LiquidGlassCard(cornerRadius: 18, padding: 12) {
-            HStack(spacing: 10) {
-                Image(systemName: "checkmark.seal.fill")
-                    .foregroundColor(.green)
-                    .font(.system(size: 16, weight: .bold))
-                Text(message)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.white)
-                Spacer()
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .foregroundColor(.green)
+                        .font(.system(size: 16, weight: .bold))
+                    Text(message)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.white)
+                    Spacer()
+                }
+
+                if !downloadManager.lastFailedBatchItems.isEmpty && !downloadManager.isDownloading {
+                    LiquidGlassPillButton(
+                        title: "Thử lại \(downloadManager.lastFailedBatchItems.count) mục lỗi",
+                        systemImage: "arrow.clockwise.circle.fill",
+                        tintColor: .orange
+                    ) {
+                        retryFailedBatchItems()
+                    }
+                }
             }
+        }
+    }
+
+    private func clipboardBannerCard(url: String) -> some View {
+        let detected = UrlDetector.detectPlatform(url)
+        return LiquidGlassCard(cornerRadius: 18, padding: 12) {
+            HStack(spacing: 10) {
+                Image(systemName: detected.sfSymbolName)
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundColor(detected.accentColor)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Phát hiện link \(detected.displayName) từ Clipboard")
+                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                        .foregroundColor(.white)
+                    Text(url)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.68))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Spacer(minLength: 4)
+
+                LiquidGlassPillButton(
+                    title: "Bắt ngay",
+                    systemImage: "bolt.fill",
+                    tintColor: .cyan
+                ) {
+                    urlInput = url
+                    selectedPlatform = detected
+                    clipboardDetectedUrl = nil
+                    lastDismissedClipboardUrl = url
+                    startExtraction()
+                }
+
+                Button(action: {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        lastDismissedClipboardUrl = url
+                        clipboardDetectedUrl = nil
+                    }
+                }) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(.white.opacity(0.65))
+                        .padding(7)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(Circle())
+                }
+                .accessibilityLabel("Đóng gợi ý Clipboard")
+            }
+        }
+    }
+
+    private var privateVaultToggleRow: some View {
+        HStack(spacing: 8) {
+            LiquidGlassPillButton(
+                title: vaultAuth.saveToVaultByDefault ? "Lưu vào Kho Bí mật 🔒" : "Lưu vào Kho Bí mật",
+                systemImage: vaultAuth.saveToVaultByDefault ? "lock.fill" : "lock.open.fill",
+                isSelected: vaultAuth.saveToVaultByDefault,
+                tintColor: vaultAuth.saveToVaultByDefault ? .orange : .purple
+            ) {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+                    vaultAuth.saveToVaultByDefault.toggle()
+                }
+            }
+
+            Text(vaultAuth.saveToVaultByDefault ? "Ẩn khỏi Thư viện Ảnh" : "Lưu vào Ảnh công khai")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(.white.opacity(0.62))
+                .lineLimit(1)
+
+            Spacer()
         }
     }
 
@@ -657,6 +792,12 @@ struct ContentView: View {
                 let selectableTargets = batchOptions.count >= 2
                     ? batchOptions
                     : info.options.filter { $0.mediaType != .audio }
+                let unseenTargets = selectableTargets.filter {
+                    !ledgerStore.isDownloaded(option: $0, platform: info.platform)
+                }
+                let hasPartialUnseen = !unseenTargets.isEmpty && unseenTargets.count < selectableTargets.count
+                let allUnseenSelected = !unseenTargets.isEmpty &&
+                    unseenTargets.allSatisfy { checkedOptionIds.contains($0.id) }
                 let allTargetsSelected = !selectableTargets.isEmpty &&
                     selectableTargets.allSatisfy { checkedOptionIds.contains($0.id) }
 
@@ -669,16 +810,28 @@ struct ContentView: View {
                     Spacer()
 
                     if selectableTargets.count >= 2 {
-                        LiquidGlassPillButton(
-                            title: allTargetsSelected
+                        let shouldOfferUnseenFirst = hasPartialUnseen && !allUnseenSelected
+                        let toggleTitle: String = {
+                            if shouldOfferUnseenFirst {
+                                return "Chọn \(unseenTargets.count) mục mới"
+                            }
+                            return allTargetsSelected
                                 ? "Chỉ chọn tốt nhất"
-                                : "Chọn tất cả (\(selectableTargets.count))",
+                                : "Chọn tất cả (\(selectableTargets.count))"
+                        }()
+                        LiquidGlassPillButton(
+                            title: toggleTitle,
                             systemImage: allTargetsSelected ? "sparkles" : "checkmark.rectangle.stack.fill",
                             isSelected: allTargetsSelected,
                             tintColor: allTargetsSelected ? .cyan : .green
                         ) {
                             withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
-                                if allTargetsSelected {
+                                if shouldOfferUnseenFirst {
+                                    checkedOptionIds = Set(unseenTargets.map { $0.id })
+                                    if let firstUnseen = unseenTargets.first {
+                                        selectedOption = firstUnseen
+                                    }
+                                } else if allTargetsSelected {
                                     if let best = info.bestOption {
                                         checkedOptionIds = [best.id]
                                         selectedOption = best
@@ -699,6 +852,7 @@ struct ContentView: View {
                     ForEach(info.options) { option in
                         let isChecked = checkedOptionIds.contains(option.id)
                         let isPreviewFocused = selectedOption?.id == option.id
+                        let isAlreadyDownloaded = ledgerStore.isDownloaded(option: option, platform: info.platform)
                         HStack(spacing: 8) {
                             Button(action: {
                                 withAnimation(.spring(response: 0.26, dampingFraction: 0.80)) {
@@ -756,6 +910,14 @@ struct ContentView: View {
                                         .lineLimit(1)
 
                                     Spacer()
+
+                                    if isAlreadyDownloaded {
+                                        LiquidGlassBadge(
+                                            text: "Đã tải ✓",
+                                            systemImage: "checkmark.seal.fill",
+                                            color: .green
+                                        )
+                                    }
 
                                     if option.audioUrl != nil {
                                         LiquidGlassBadge(
@@ -831,6 +993,9 @@ struct ContentView: View {
                     }
                 }
 
+                // Private Vault destination toggle
+                privateVaultToggleRow
+
                 // Download & Share Action Buttons
                 let checkedOptions = info.options.filter { checkedOptionIds.contains($0.id) }
                 let chosen = checkedOptions.first ?? selectedOption ?? info.bestOption
@@ -839,7 +1004,9 @@ struct ContentView: View {
                     LiquidGlassPrimaryButton(
                         title: downloadManager.isDownloading
                             ? "Đang tải \(checkedOptions.count) mục đã chọn..."
-                            : "Tải \(checkedOptions.count) Mục Đã Chọn về Ảnh",
+                            : (vaultAuth.saveToVaultByDefault
+                                ? "Tải \(checkedOptions.count) Mục vào Kho Bí mật 🔒"
+                                : "Tải \(checkedOptions.count) Mục Đã Chọn về Ảnh"),
                         systemImage: "checkmark.rectangle.stack.fill",
                         isDisabled: downloadManager.isDownloading,
                         isLoading: downloadManager.isDownloading
@@ -851,7 +1018,9 @@ struct ContentView: View {
                         LiquidGlassPrimaryButton(
                             title: downloadManager.isDownloading
                                 ? "Đang tải về máy..."
-                                : "Tải Ngay & Lưu vào Ảnh",
+                                : (vaultAuth.saveToVaultByDefault
+                                    ? "Tải Ngay vào Kho Bí mật 🔒"
+                                    : "Tải Ngay & Lưu vào Ảnh"),
                             systemImage: "arrow.down.to.line.compact",
                             isDisabled: downloadManager.isDownloading,
                             isLoading: downloadManager.isDownloading
@@ -888,10 +1057,27 @@ struct ContentView: View {
                 }
 
                 if batchOptions.count > 1 && checkedOptions.count <= 1 {
+                    let unseenBatch = batchOptions.filter {
+                        !ledgerStore.isDownloaded(option: $0, platform: info.platform)
+                    }
+                    let skippedCount = batchOptions.count - unseenBatch.count
+                    let smartBatchTitle: String = {
+                        if downloadManager.isDownloading {
+                            return "Đang tải trọn bộ..."
+                        }
+                        if !unseenBatch.isEmpty && unseenBatch.count < batchOptions.count {
+                            return "Tải \(unseenBatch.count) Story mới (bỏ qua \(skippedCount) đã tải)"
+                        } else if unseenBatch.isEmpty {
+                            return "Tải lại trọn bộ \(batchOptions.count) mục"
+                        }
+                        return "Tải trọn bộ \(batchOptions.count) \(batchLabelNoun) về Ảnh (Full HD)"
+                    }()
+                    let targetBatch = (unseenBatch.isEmpty || unseenBatch.count == batchOptions.count)
+                        ? batchOptions
+                        : unseenBatch
+
                     LiquidGlassPrimaryButton(
-                        title: downloadManager.isDownloading
-                            ? "Đang tải trọn bộ \(batchOptions.count) mục..."
-                            : "Tải trọn bộ \(batchOptions.count) \(batchLabelNoun) về Ảnh (Full HD)",
+                        title: smartBatchTitle,
                         systemImage: isAllPhotoBatch ? "photo.stack.fill" : "square.stack.3d.down.right.fill",
                         isDisabled: downloadManager.isDownloading,
                         isLoading: downloadManager.isDownloading,
@@ -901,7 +1087,7 @@ struct ContentView: View {
                             Color(red: 0.38, green: 0.46, blue: 0.96)
                         ]
                     ) {
-                        triggerBatchDownload(info: info, options: batchOptions)
+                        triggerBatchDownload(info: info, options: targetBatch)
                     }
                 }
             }
@@ -927,107 +1113,310 @@ struct ContentView: View {
     // MARK: - 6. Downloaded History Section
 
     private var downloadedHistoryCard: some View {
-        LiquidGlassCard {
+        let publicItems = downloadManager.downloadedItems.filter { !$0.isPrivateVault }
+        let vaultItems = downloadManager.downloadedItems.filter { $0.isPrivateVault }
+        let activeTabItems = showPrivateVaultTab ? vaultItems : publicItems
+        let searchQuery = historySearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filteredItems = activeTabItems.filter { item in
+            let matchesType = historyMediaFilter == nil || item.mediaType == historyMediaFilter
+            let matchesQuery = searchQuery.isEmpty ||
+                item.title.lowercased().contains(searchQuery) ||
+                item.platformName.lowercased().contains(searchQuery) ||
+                item.qualityLabel.lowercased().contains(searchQuery)
+            return matchesType && matchesQuery
+        }
+
+        return LiquidGlassCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Image(systemName: "tray.and.arrow.down.fill")
-                        .foregroundColor(.cyan)
+                    Image(systemName: showPrivateVaultTab ? "lock.shield.fill" : "tray.and.arrow.down.fill")
+                        .foregroundColor(showPrivateVaultTab ? .orange : .cyan)
                     Text("Lịch sử Tải xuống (\(downloadManager.downloadedItems.count))")
                         .font(.system(size: 15, weight: .bold, design: .rounded))
                         .foregroundColor(.white)
                     Spacer()
+
+                    if showPrivateVaultTab && vaultAuth.isVaultUnlocked {
+                        LiquidGlassPillButton(
+                            title: "Khóa",
+                            systemImage: "lock.fill",
+                            tintColor: .orange
+                        ) {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                vaultAuth.lockVault()
+                            }
+                        }
+                    }
                 }
 
-                if downloadManager.downloadedItems.isEmpty {
-                    Text("Chưa có video nào được tải. Các video tải về sẽ tự động lưu vào Thư viện Ảnh (Photos) và hiển thị tại đây.")
+                // Segmented Pills: Công khai vs Kho Bí mật
+                HStack(spacing: 8) {
+                    LiquidGlassPillButton(
+                        title: "Công khai (\(publicItems.count))",
+                        systemImage: "photo.on.rectangle.angled",
+                        isSelected: !showPrivateVaultTab,
+                        tintColor: .cyan
+                    ) {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                            showPrivateVaultTab = false
+                        }
+                    }
+
+                    LiquidGlassPillButton(
+                        title: "Kho Bí mật 🔒 (\(vaultItems.count))",
+                        systemImage: vaultAuth.isVaultUnlocked ? "lock.open.fill" : "lock.fill",
+                        isSelected: showPrivateVaultTab,
+                        tintColor: .orange
+                    ) {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                            showPrivateVaultTab = true
+                        }
+                    }
+
+                    Spacer()
+                }
+
+                if showPrivateVaultTab && !vaultAuth.isVaultUnlocked {
+                    VStack(spacing: 12) {
+                        Image(systemName: "faceid")
+                            .font(.system(size: 34, weight: .semibold))
+                            .foregroundColor(.orange)
+
+                        Text("Kho Bí mật đang được khóa")
+                            .font(.system(size: 14, weight: .bold, design: .rounded))
+                            .foregroundColor(.white)
+
+                        Text("Các tệp lưu ở đây được ẩn khỏi Thư viện Ảnh & iCloud Backup. Xác thực Face ID / Touch ID hoặc Mật mã thiết bị để xem.")
+                            .font(.system(size: 12))
+                            .foregroundColor(.white.opacity(0.68))
+                            .multilineTextAlignment(.center)
+
+                        if let authErr = vaultAuth.lastAuthError {
+                            Text(authErr)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(.orange)
+                                .multilineTextAlignment(.center)
+                        }
+
+                        LiquidGlassPrimaryButton(
+                            title: "Mở khóa Face ID / Mật mã",
+                            systemImage: "lock.open.fill",
+                            gradientColors: [
+                                Color(red: 0.96, green: 0.56, blue: 0.18),
+                                Color(red: 0.94, green: 0.34, blue: 0.44)
+                            ]
+                        ) {
+                            Task {
+                                _ = await vaultAuth.authenticateVault()
+                            }
+                        }
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity)
+                    .background(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(Color.black.opacity(0.32))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
+                    )
+                } else {
+                    // Search bar + Type Filter Chips
+                    if !activeTabItems.isEmpty {
+                        HStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 13))
+                                .foregroundColor(.white.opacity(0.55))
+                            TextField("Tìm kiếm theo tên, nguồn...", text: $historySearchText)
+                                .font(.system(size: 13))
+                                .foregroundColor(.white)
+                                .textInputAutocapitalization(.never)
+                                .disableAutocorrection(true)
+                            if !historySearchText.isEmpty {
+                                Button(action: { historySearchText = "" }) {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 14))
+                                        .foregroundColor(.white.opacity(0.45))
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Color.black.opacity(0.35))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.15), lineWidth: 1)
+                        )
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                LiquidGlassPillButton(
+                                    title: "Tất cả",
+                                    systemImage: "square.grid.2x2.fill",
+                                    isSelected: historyMediaFilter == nil,
+                                    tintColor: .cyan
+                                ) {
+                                    historyMediaFilter = nil
+                                }
+                                LiquidGlassPillButton(
+                                    title: "Video",
+                                    systemImage: "video.fill",
+                                    isSelected: historyMediaFilter == .video,
+                                    tintColor: .purple
+                                ) {
+                                    historyMediaFilter = .video
+                                }
+                                LiquidGlassPillButton(
+                                    title: "Ảnh",
+                                    systemImage: "photo.fill",
+                                    isSelected: historyMediaFilter == .image,
+                                    tintColor: .green
+                                ) {
+                                    historyMediaFilter = .image
+                                }
+                                LiquidGlassPillButton(
+                                    title: "Nhạc",
+                                    systemImage: "waveform",
+                                    isSelected: historyMediaFilter == .audio,
+                                    tintColor: .pink
+                                ) {
+                                    historyMediaFilter = .audio
+                                }
+                            }
+                        }
+                    }
+
+                    if activeTabItems.isEmpty {
+                        Text(
+                            showPrivateVaultTab
+                                ? "Kho Bí mật đang trống. Hãy bật \"Lưu vào Kho Bí mật\" trước khi tải video hoặc ảnh riêng tư."
+                                : "Chưa có video nào được tải. Các video tải về sẽ tự động lưu vào Thư viện Ảnh (Photos) và hiển thị tại đây."
+                        )
                         .font(.system(size: 12))
                         .foregroundColor(.white.opacity(0.60))
                         .padding(.vertical, 8)
-                } else {
-                    VStack(spacing: 10) {
-                        ForEach(downloadManager.downloadedItems) { item in
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack(alignment: .top) {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(item.title)
-                                            .font(.system(size: 13, weight: .bold, design: .rounded))
-                                            .foregroundColor(.white)
-                                            .lineLimit(1)
+                    } else if filteredItems.isEmpty {
+                        Text("Không tìm thấy mục nào khớp với bộ lọc hiện tại.")
+                            .font(.system(size: 12))
+                            .foregroundColor(.white.opacity(0.60))
+                            .padding(.vertical, 8)
+                    } else {
+                        VStack(spacing: 10) {
+                            ForEach(filteredItems) { item in
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack(alignment: .top) {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(item.title)
+                                                .font(.system(size: 13, weight: .bold, design: .rounded))
+                                                .foregroundColor(.white)
+                                                .lineLimit(1)
 
-                                        HStack(spacing: 6) {
-                                            LiquidGlassBadge(
-                                                text: item.platformName,
-                                                color: .cyan
-                                            )
-                                            LiquidGlassBadge(
-                                                text: item.qualityLabel,
-                                                color: .purple
-                                            )
-                                            Text(item.formattedSize)
-                                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                                .foregroundColor(.white.opacity(0.72))
-
-                                            if item.savedToPhotos {
+                                            HStack(spacing: 6) {
                                                 LiquidGlassBadge(
-                                                    text: "Đã lưu vào Ảnh",
-                                                    systemImage: "photo.badge.checkmark",
-                                                    color: .green
+                                                    text: item.platformName,
+                                                    color: .cyan
+                                                )
+                                                LiquidGlassBadge(
+                                                    text: item.qualityLabel,
+                                                    color: .purple
+                                                )
+                                                Text(item.formattedSize)
+                                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                                    .foregroundColor(.white.opacity(0.72))
+
+                                                if item.savedToPhotos {
+                                                    LiquidGlassBadge(
+                                                        text: "Đã lưu vào Ảnh",
+                                                        systemImage: "photo.badge.checkmark",
+                                                        color: .green
+                                                    )
+                                                } else if item.isPrivateVault {
+                                                    LiquidGlassBadge(
+                                                        text: "Kho Bí mật",
+                                                        systemImage: "lock.fill",
+                                                        color: .orange
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Spacer()
+                                    }
+
+                                    HStack(spacing: 8) {
+                                        LiquidGlassPillButton(
+                                            title: item.mediaType == .image ? "Xem" : "Phát",
+                                            systemImage: item.mediaType == .image ? "eye.circle.fill" : "play.circle.fill",
+                                            tintColor: .cyan
+                                        ) {
+                                            if item.mediaType == .image {
+                                                activeImageTarget = PreviewableImageTarget(
+                                                    url: item.fileURL,
+                                                    title: item.title,
+                                                    option: nil,
+                                                    mediaInfo: nil
+                                                )
+                                            } else {
+                                                activeVideoTarget = PlayableVideoTarget(
+                                                    url: item.fileURL,
+                                                    title: item.title
                                                 )
                                             }
                                         }
-                                    }
-                                    Spacer()
-                                }
 
-                                HStack(spacing: 8) {
-                                    LiquidGlassPillButton(
-                                        title: item.mediaType == .image ? "Xem" : "Phát",
-                                        systemImage: item.mediaType == .image ? "eye.circle.fill" : "play.circle.fill",
-                                        tintColor: .cyan
-                                    ) {
-                                        if item.mediaType == .image {
-                                            activeImageTarget = PreviewableImageTarget(
-                                                url: item.fileURL,
-                                                title: item.title,
-                                                option: nil,
-                                                mediaInfo: nil
-                                            )
+                                        if item.isPrivateVault {
+                                            LiquidGlassPillButton(
+                                                title: "Đưa ra Công khai",
+                                                systemImage: "arrow.up.right.square.fill",
+                                                tintColor: .orange
+                                            ) {
+                                                Task {
+                                                    if let moved = await downloadManager.moveItemToPublic(item) {
+                                                        await MainActor.run {
+                                                            statusBanner = moved.savedToPhotos
+                                                                ? "Đã chuyển \"\(moved.title)\" ra Công khai & lưu vào Thư viện Ảnh!"
+                                                                : "Đã chuyển \"\(moved.title)\" ra thư mục Công khai!"
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         } else {
-                                            activeVideoTarget = PlayableVideoTarget(
-                                                url: item.fileURL,
-                                                title: item.title
-                                            )
+                                            LiquidGlassPillButton(
+                                                title: "Chia sẻ / Lưu Tệp",
+                                                systemImage: "square.and.arrow.up",
+                                                tintColor: .green
+                                            ) {
+                                                activeShareTarget = SharePayloadTarget(items: [item.fileURL])
+                                            }
+                                        }
+
+                                        Spacer()
+
+                                        LiquidGlassPillButton(
+                                            title: "Xóa",
+                                            systemImage: "trash",
+                                            tintColor: .pink
+                                        ) {
+                                            downloadManager.deleteItem(item)
                                         }
                                     }
-
-                                    LiquidGlassPillButton(
-                                        title: "Chia sẻ / Lưu Tệp",
-                                        systemImage: "square.and.arrow.up",
-                                        tintColor: .green
-                                    ) {
-                                        activeShareTarget = SharePayloadTarget(items: [item.fileURL])
-                                    }
-
-                                    Spacer()
-
-                                    LiquidGlassPillButton(
-                                        title: "Xóa",
-                                        systemImage: "trash",
-                                        tintColor: .pink
-                                    ) {
-                                        downloadManager.deleteItem(item)
-                                    }
                                 }
+                                .padding(12)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .fill(Color.white.opacity(0.05))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .strokeBorder(
+                                            item.isPrivateVault ? Color.orange.opacity(0.24) : Color.white.opacity(0.12),
+                                            lineWidth: 1
+                                        )
+                                )
                             }
-                            .padding(12)
-                            .background(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .fill(Color.white.opacity(0.05))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
-                            )
                         }
                     }
                 }
@@ -1061,10 +1450,59 @@ struct ContentView: View {
         }
     }
 
+    private func checkClipboardForSupportedLink() {
+        let pasteboard = UIPasteboard.general
+        let currentCount = pasteboard.changeCount
+        guard currentCount != lastCheckedPasteboardChangeCount else { return }
+        guard pasteboard.hasURLs || pasteboard.hasStrings else { return }
+        lastCheckedPasteboardChangeCount = currentCount
+
+        guard let rawClip = pasteboard.string,
+              let firstUrl = UrlDetector.extractFirstUrl(rawClip) else {
+            return
+        }
+        let cleaned = UrlDetector.cleanUrl(firstUrl)
+        guard UrlDetector.detectPlatform(cleaned) != .unknown else { return }
+        guard cleaned != lastDismissedClipboardUrl else { return }
+
+        let existingSingle = UrlDetector.extractFirstUrl(urlInput).map { UrlDetector.cleanUrl($0) } ?? ""
+        if existingSingle == cleaned && UrlDetector.extractAllUrls(urlInput).count <= 1 {
+            return
+        }
+
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
+            clipboardDetectedUrl = cleaned
+        }
+    }
+
+    private func handleIncomingDeepLink(_ url: URL) {
+        guard url.scheme?.lowercased() == "omnisaver" else { return }
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let queryTarget = components?.queryItems?.first(where: { $0.name.lowercased() == "url" })?.value
+        let rawCandidate = queryTarget
+            ?? UrlDetector.extractFirstUrl(url.absoluteString.removingPercentEncoding ?? url.absoluteString)
+            ?? ""
+        guard let extracted = UrlDetector.extractFirstUrl(rawCandidate) else { return }
+        let cleaned = UrlDetector.cleanUrl(extracted)
+        urlInput = cleaned
+        let detected = UrlDetector.detectPlatform(cleaned)
+        if detected != .unknown {
+            selectedPlatform = detected
+        }
+        clipboardDetectedUrl = nil
+        startExtraction()
+    }
+
     private func applyExtractedInfo(_ info: ExtractedMediaInfo) {
+        let initialOpt = info.options.first(where: {
+            $0.isHighestQuality && !ledgerStore.isDownloaded(option: $0, platform: info.platform)
+        }) ?? info.options.first(where: {
+            $0.mediaType != .audio && !ledgerStore.isDownloaded(option: $0, platform: info.platform)
+        }) ?? info.bestOption
+
         self.extractedInfo = info
-        self.selectedOption = info.bestOption
-        self.checkedOptionIds = Set(info.bestOption.map { [$0.id] } ?? [])
+        self.selectedOption = initialOpt
+        self.checkedOptionIds = Set(initialOpt.map { [$0.id] } ?? [])
         self.selectedPlatform = info.platform != .unknown ? info.platform : self.selectedPlatform
         self.extractionError = nil
     }
@@ -1072,12 +1510,19 @@ struct ContentView: View {
     private func triggerDownload(info: ExtractedMediaInfo, option: MediaOption) {
         extractionError = nil
         statusBanner = nil
+        let toVault = vaultAuth.saveToVaultByDefault
 
         Task {
             do {
-                let item = try await downloadManager.startDownload(mediaInfo: info, option: option)
+                let item = try await downloadManager.startDownload(
+                    mediaInfo: info,
+                    option: option,
+                    saveToPrivateVault: toVault
+                )
                 await MainActor.run {
-                    if item.savedToPhotos {
+                    if item.isPrivateVault {
+                        self.statusBanner = "Đã tải xong \(item.qualityLabel) & cất vào Kho Bí mật 🔒!"
+                    } else if item.savedToPhotos {
                         self.statusBanner = "Đã tải xong \(item.qualityLabel) & lưu vào Thư viện Ảnh!"
                     } else if downloadManager.lastPhotoPermissionDenied {
                         self.statusBanner = "Đã tải về Tệp, nhưng chưa có quyền Lưu vào Ảnh. Hãy bật Cài đặt > OmniSaver > Ảnh!"
@@ -1096,12 +1541,24 @@ struct ContentView: View {
     private func triggerBatchDownload(info: ExtractedMediaInfo, options: [MediaOption]) {
         extractionError = nil
         statusBanner = nil
+        let toVault = vaultAuth.saveToVaultByDefault
 
         Task {
             do {
-                let items = try await downloadManager.startDownloadBatch(mediaInfo: info, options: options)
+                let items = try await downloadManager.startDownloadBatch(
+                    mediaInfo: info,
+                    options: options,
+                    saveToPrivateVault: toVault
+                )
                 await MainActor.run {
-                    self.statusBanner = "Đã tải trọn bộ \(items.count)/\(options.count) mục đã chọn & lưu vào Thư viện Ảnh!"
+                    let failedCount = downloadManager.lastFailedBatchItems.count
+                    if failedCount > 0 {
+                        self.statusBanner = "Đã tải \(items.count)/\(options.count) mục (\(failedCount) mục lỗi có thể thử lại bên dưới)."
+                    } else if toVault {
+                        self.statusBanner = "Đã tải trọn bộ \(items.count)/\(options.count) mục vào Kho Bí mật 🔒!"
+                    } else {
+                        self.statusBanner = "Đã tải trọn bộ \(items.count)/\(options.count) mục đã chọn & lưu vào Thư viện Ảnh!"
+                    }
                 }
             } catch {
                 await MainActor.run {
@@ -1111,23 +1568,41 @@ struct ContentView: View {
         }
     }
 
+    private func retryFailedBatchItems() {
+        guard !downloadManager.isDownloading,
+              let info = downloadManager.lastFailedMediaInfo,
+              !downloadManager.lastFailedBatchItems.isEmpty else {
+            return
+        }
+        let itemsToRetry = downloadManager.lastFailedBatchItems
+        triggerBatchDownload(info: info, options: itemsToRetry)
+    }
+
     private func triggerMultiUrlBatchDownload(urls: [String]) {
         guard !urls.isEmpty, !downloadManager.isDownloading else { return }
         extractionError = nil
         statusBanner = nil
+        let toVault = vaultAuth.saveToVaultByDefault
 
         Task {
-            let result = await downloadManager.startMultiUrlBatchDownload(urls: urls)
+            let result = await downloadManager.startMultiUrlBatchDownload(
+                urls: urls,
+                saveToPrivateVault: toVault
+            )
             await MainActor.run {
                 let savedCount = result.succeeded.filter { $0.savedToPhotos }.count
                 if result.succeeded.isEmpty {
                     self.extractionError = "Không thể tải được \(result.failedCount)/\(urls.count) link. Hãy kiểm tra lại đường dẫn hoặc đăng nhập trong Trình duyệt Riêng tư."
                 } else if result.failedCount == 0 {
-                    self.statusBanner = savedCount > 0
-                        ? "Đã tải hàng loạt thành công \(result.succeeded.count) video/ảnh từ \(urls.count) link & lưu vào Thư viện Ảnh!"
-                        : "Đã tải hàng loạt thành công \(result.succeeded.count) mục từ \(urls.count) link!"
+                    if toVault {
+                        self.statusBanner = "Đã tải hàng loạt thành công \(result.succeeded.count) mục từ \(urls.count) link vào Kho Bí mật 🔒!"
+                    } else {
+                        self.statusBanner = savedCount > 0
+                            ? "Đã tải hàng loạt thành công \(result.succeeded.count) video/ảnh từ \(urls.count) link & lưu vào Thư viện Ảnh!"
+                            : "Đã tải hàng loạt thành công \(result.succeeded.count) mục từ \(urls.count) link!"
+                    }
                 } else {
-                    self.statusBanner = "Đã tải thành công \(result.succeeded.count) video/ảnh vào Ảnh (\(result.failedCount)/\(urls.count) link không thể trích xuất)."
+                    self.statusBanner = "Đã tải thành công \(result.succeeded.count) video/ảnh (\(result.failedCount)/\(urls.count) link không thể trích xuất)."
                 }
             }
         }

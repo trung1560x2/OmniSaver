@@ -124,6 +124,14 @@ final class AuthCookieStore: ObservableObject {
             return cookie.contains("auth_token=") || cookie.contains("ct0=")
         case .tiktok:
             return cookie.contains("sessionid=") || cookie.contains("sid_tt=") || cookie.contains("uid_tt=")
+        case .douyin:
+            return cookie.contains("sessionid=") || cookie.contains("odin_tt=")
+        case .pinterest:
+            return cookie.contains("_pinterest_sess=") || cookie.contains("_auth=")
+        case .reddit:
+            return cookie.contains("reddit_session=") || cookie.contains("token_v2=")
+        case .youtube:
+            return cookie.contains("SAPISID=") || cookie.contains("SID=") || cookie.contains("__Secure-")
         case .unknown:
             return !cookie.isEmpty
         }

@@ -113,6 +113,24 @@
                     android:visibility="gone" />
 
                 <TextView
+                    android:id="@+id/tvDownloadedBadge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="6dp"
+                    android:background="@drawable/bg_liquid_glass_pill"
+                    android:maxLines="1"
+                    android:paddingStart="8dp"
+                    android:paddingTop="2dp"
+                    android:paddingEnd="8dp"
+                    android:paddingBottom="2dp"
+                    android:singleLine="true"
+                    android:text="ĐÃ TẢI ✓"
+                    android:textColor="#86EFAC"
+                    android:textSize="10sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+
+                <TextView
                     android:id="@+id/tvNoWatermarkBadge"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"

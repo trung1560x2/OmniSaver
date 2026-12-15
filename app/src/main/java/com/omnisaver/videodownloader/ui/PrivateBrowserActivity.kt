@@ -36,7 +36,9 @@ import com.omnisaver.videodownloader.model.MediaOption
 import com.omnisaver.videodownloader.model.MediaType
 import com.omnisaver.videodownloader.model.SocialPlatform
 import com.omnisaver.videodownloader.util.AuthCookieStore
+import com.omnisaver.videodownloader.util.DownloadedLedgerStore
 import com.omnisaver.videodownloader.util.UrlDetector
+import com.omnisaver.videodownloader.util.VaultAuthHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -326,6 +328,10 @@ class PrivateBrowserActivity : AppCompatActivity() {
             SocialPlatform.INSTAGRAM -> if (loggedIn) "https://www.instagram.com/" else authCookieStore.getDefaultLoginUrl(platform)
             SocialPlatform.X_TWITTER -> if (loggedIn) "https://x.com/home" else authCookieStore.getDefaultLoginUrl(platform)
             SocialPlatform.TIKTOK -> if (loggedIn) "https://www.tiktok.com/" else authCookieStore.getDefaultLoginUrl(platform)
+            SocialPlatform.DOUYIN -> "https://www.douyin.com/"
+            SocialPlatform.YOUTUBE -> "https://m.youtube.com/"
+            SocialPlatform.PINTEREST -> "https://www.pinterest.com/"
+            SocialPlatform.REDDIT -> "https://www.reddit.com/"
             SocialPlatform.THREADS -> if (loggedIn) "https://www.threads.net/" else authCookieStore.getDefaultLoginUrl(platform)
             SocialPlatform.UNKNOWN -> "https://m.facebook.com/"
         }
@@ -369,6 +375,10 @@ class PrivateBrowserActivity : AppCompatActivity() {
             SocialPlatform.INSTAGRAM -> "https://.instagram.com"
             SocialPlatform.X_TWITTER -> "https://.x.com"
             SocialPlatform.TIKTOK -> "https://.tiktok.com"
+            SocialPlatform.DOUYIN -> "https://.douyin.com"
+            SocialPlatform.YOUTUBE -> "https://.youtube.com"
+            SocialPlatform.PINTEREST -> "https://.pinterest.com"
+            SocialPlatform.REDDIT -> "https://.reddit.com"
             SocialPlatform.THREADS -> "https://.threads.net"
             SocialPlatform.UNKNOWN -> return
         }
@@ -829,11 +839,12 @@ class PrivateBrowserActivity : AppCompatActivity() {
             mergedHeaders["Referer"] = currentUrl.ifBlank { mediaInfo.platform.referer }
         }
 
+        val saveToVault = VaultAuthHelper(this).isVaultModeEnabled
         val enrichedOption = selectedOption.copy(customHeaders = mergedHeaders)
         val fileName = omniDownloadManager.buildFileName(mediaInfo, enrichedOption)
 
         val downloadId = try {
-            omniDownloadManager.enqueueDownload(mediaInfo, enrichedOption, fileName)
+            omniDownloadManager.enqueueDownload(mediaInfo, enrichedOption, fileName, saveToVault)
         } catch (e: Exception) {
             Toast.makeText(
                 this,
@@ -845,18 +856,20 @@ class PrivateBrowserActivity : AppCompatActivity() {
 
         Toast.makeText(
             this,
-            "Đang tải xuống: $fileName (Xem trên thanh thông báo hoặc Thư viện)",
+            if (saveToVault) "Đang lưu vào Kho Bí mật: $fileName" else "Đang tải xuống: $fileName (Xem trên thanh thông báo hoặc Thư viện)",
             Toast.LENGTH_SHORT
         ).show()
 
         lifecycleScope.launch {
-            omniDownloadManager.observeDownloadProgress(downloadId, mediaInfo, enrichedOption, fileName)
+            omniDownloadManager.observeDownloadProgress(downloadId, mediaInfo, enrichedOption, fileName, saveToVault)
                 .collectLatest { state ->
                     when (state) {
                         is DownloadProgressState.Completed -> {
+                            DownloadedLedgerStore(this@PrivateBrowserActivity)
+                                .markDownloaded(state.option.url, state.mediaInfo.platform, state.option.mediaType)
                             Toast.makeText(
                                 this@PrivateBrowserActivity,
-                                "✓ Đã tải xong: ${state.fileName}",
+                                if (saveToVault) "🔒 Đã lưu Kho Bí mật: ${state.fileName}" else "✓ Đã tải xong: ${state.fileName}",
                                 Toast.LENGTH_SHORT
                             ).show()
                         }
@@ -879,6 +892,10 @@ class PrivateBrowserActivity : AppCompatActivity() {
             SocialPlatform.INSTAGRAM,
             SocialPlatform.X_TWITTER,
             SocialPlatform.TIKTOK,
+            SocialPlatform.DOUYIN,
+            SocialPlatform.YOUTUBE,
+            SocialPlatform.PINTEREST,
+            SocialPlatform.REDDIT,
             SocialPlatform.THREADS
         )
         var selectedIndex = platforms.indexOf(activePlatform).coerceAtLeast(0)

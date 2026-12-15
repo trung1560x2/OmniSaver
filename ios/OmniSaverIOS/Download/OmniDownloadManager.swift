@@ -15,9 +15,12 @@ final class OmniDownloadManager: ObservableObject {
     @Published var statusMessage: String = ""
     @Published var downloadedItems: [DownloadedItem] = []
     @Published var lastPhotoPermissionDenied: Bool = false
+    @Published var lastFailedBatchItems: [MediaOption] = []
+    @Published var lastFailedMediaInfo: ExtractedMediaInfo? = nil
 
     private init() {
         ensureDownloadsDirectoryExists()
+        ensureVaultDirectoryExists()
         loadHistory()
     }
 
@@ -28,12 +31,26 @@ final class OmniDownloadManager: ObservableObject {
         return docs.appendingPathComponent("OmniSaver", isDirectory: true)
     }
 
+    var privateVaultDirectory: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        return appSupport.appendingPathComponent("OmniSaverVault", isDirectory: true)
+    }
+
     private func ensureDownloadsDirectoryExists() {
         try? FileManager.default.createDirectory(at: downloadsDirectory, withIntermediateDirectories: true)
     }
 
+    private func ensureVaultDirectoryExists() {
+        var dir = privateVaultDirectory
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
+        try? dir.setResourceValues(resourceValues)
+    }
+
     func loadHistory() {
         ensureDownloadsDirectoryExists()
+        ensureVaultDirectoryExists()
         let fm = FileManager.default
         var loaded: [DownloadedItem] = []
 
@@ -42,43 +59,101 @@ final class OmniDownloadManager: ObservableObject {
             loaded = decoded.filter { fm.fileExists(atPath: $0.fileURL.path) }
         }
 
-        // Also index any existing media files in Documents/OmniSaver not yet in history
-        let knownNames = Set(loaded.map { $0.fileName })
-        if let fileURLs = try? fm.contentsOfDirectory(
-            at: downloadsDirectory,
-            includingPropertiesForKeys: [.fileSizeKey, .creationDateKey],
-            options: [.skipsHiddenFiles]
-        ) {
-            for url in fileURLs {
-                let name = url.lastPathComponent
-                guard !knownNames.contains(name) else { continue }
-                let ext = url.pathExtension.lowercased()
-                guard ["mp4", "m4a", "mp3", "jpg", "jpeg", "png", "webp"].contains(ext) else { continue }
+        // Index any existing media files in Documents/OmniSaver and Application Support/OmniSaverVault not yet in history
+        let scanTargets: [(directory: URL, relativePrefix: String, isVault: Bool)] = [
+            (downloadsDirectory, "OmniSaver", false),
+            (privateVaultDirectory, "OmniSaverVault", true)
+        ]
 
-                let attrs = try? fm.attributesOfItem(atPath: url.path)
-                let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-                let created = (attrs?[.creationDate] as? Date) ?? Date()
-                let mediaType: MediaType = (ext == "m4a" || ext == "mp3") ? .audio : (["jpg", "jpeg", "png", "webp"].contains(ext) ? .image : .video)
+        for target in scanTargets {
+            let knownNames = Set(loaded.filter { $0.isPrivateVault == target.isVault }.map { $0.fileName })
+            if let fileURLs = try? fm.contentsOfDirectory(
+                at: target.directory,
+                includingPropertiesForKeys: [.fileSizeKey, .creationDateKey],
+                options: [.skipsHiddenFiles]
+            ) {
+                for url in fileURLs {
+                    let name = url.lastPathComponent
+                    guard !knownNames.contains(name) else { continue }
+                    let ext = url.pathExtension.lowercased()
+                    guard ["mp4", "m4a", "mp3", "jpg", "jpeg", "png", "webp"].contains(ext) else { continue }
 
-                let recovered = DownloadedItem(
-                    id: UUID().uuidString,
-                    title: url.deletingPathExtension().lastPathComponent,
-                    platformName: "OmniSaver",
-                    qualityLabel: mediaType == .audio ? "Audio" : "HD",
-                    fileName: name,
-                    localRelativePath: "OmniSaver/\(name)",
-                    fileSizeBytes: size,
-                    createdAt: created,
-                    savedToPhotos: false,
-                    mediaType: mediaType
-                )
-                loaded.append(recovered)
+                    let attrs = try? fm.attributesOfItem(atPath: url.path)
+                    let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                    let created = (attrs?[.creationDate] as? Date) ?? Date()
+                    let mediaType: MediaType = (ext == "m4a" || ext == "mp3")
+                        ? .audio
+                        : (["jpg", "jpeg", "png", "webp"].contains(ext) ? .image : .video)
+
+                    let recovered = DownloadedItem(
+                        id: UUID().uuidString,
+                        title: url.deletingPathExtension().lastPathComponent,
+                        platformName: "OmniSaver",
+                        qualityLabel: mediaType == .audio ? "Audio" : "HD",
+                        fileName: name,
+                        localRelativePath: "\(target.relativePrefix)/\(name)",
+                        fileSizeBytes: size,
+                        createdAt: created,
+                        savedToPhotos: false,
+                        mediaType: mediaType,
+                        isPrivateVault: target.isVault
+                    )
+                    loaded.append(recovered)
+                }
             }
         }
 
         loaded.sort { $0.createdAt > $1.createdAt }
         downloadedItems = loaded
         persistHistory()
+    }
+
+    func moveItemToPublic(_ item: DownloadedItem) async -> DownloadedItem? {
+        guard item.isPrivateVault else { return item }
+        ensureDownloadsDirectoryExists()
+        let fm = FileManager.default
+        let sourceUrl = item.fileURL
+        guard fm.fileExists(atPath: sourceUrl.path) else { return nil }
+
+        var targetName = item.fileName
+        var destUrl = downloadsDirectory.appendingPathComponent(targetName)
+        if fm.fileExists(atPath: destUrl.path) {
+            let stem = (targetName as NSString).deletingPathExtension
+            let ext = (targetName as NSString).pathExtension
+            targetName = ext.isEmpty
+                ? "\(stem)_\(Int(Date().timeIntervalSince1970))"
+                : "\(stem)_\(Int(Date().timeIntervalSince1970)).\(ext)"
+            destUrl = downloadsDirectory.appendingPathComponent(targetName)
+        }
+
+        do {
+            try fm.moveItem(at: sourceUrl, to: destUrl)
+        } catch {
+            return nil
+        }
+
+        let savedToPhotos = await saveToPhotoLibraryIfApplicable(fileURL: destUrl, mediaType: item.mediaType)
+        let updated = DownloadedItem(
+            id: item.id,
+            title: item.title,
+            platformName: item.platformName,
+            qualityLabel: item.qualityLabel,
+            fileName: targetName,
+            localRelativePath: "OmniSaver/\(targetName)",
+            fileSizeBytes: item.fileSizeBytes,
+            createdAt: item.createdAt,
+            savedToPhotos: savedToPhotos,
+            mediaType: item.mediaType,
+            isPrivateVault: false
+        )
+
+        if let idx = downloadedItems.firstIndex(where: { $0.id == item.id }) {
+            downloadedItems[idx] = updated
+        } else {
+            downloadedItems.insert(updated, at: 0)
+        }
+        persistHistory()
+        return updated
     }
 
     func deleteItem(_ item: DownloadedItem) {
@@ -95,8 +170,13 @@ final class OmniDownloadManager: ObservableObject {
 
     // MARK: - Download & ISO-BMFF Muxing Pipeline
 
-    func startDownload(mediaInfo: ExtractedMediaInfo, option: MediaOption) async throws -> DownloadedItem {
+    func startDownload(
+        mediaInfo: ExtractedMediaInfo,
+        option: MediaOption,
+        saveToPrivateVault: Bool = false
+    ) async throws -> DownloadedItem {
         ensureDownloadsDirectoryExists()
+        ensureVaultDirectoryExists()
         isDownloading = true
         progress = 0.02
         statusMessage = "Đang khởi tạo kết nối tải xuống..."
@@ -110,18 +190,27 @@ final class OmniDownloadManager: ObservableObject {
             option: option,
             statusPrefix: "",
             progressStart: 0.0,
-            progressSpan: 1.0
+            progressSpan: 1.0,
+            saveToPrivateVault: saveToPrivateVault
         )
 
         progress = 1.0
-        statusMessage = item.savedToPhotos
-            ? "Đã tải xong & lưu vào Thư viện Ảnh!"
-            : "Đã tải xong vào thư mục OmniSaver!"
+        if saveToPrivateVault {
+            statusMessage = "Đã tải xong & cất vào Kho Bí mật 🔒!"
+        } else {
+            statusMessage = item.savedToPhotos
+                ? "Đã tải xong & lưu vào Thư viện Ảnh!"
+                : "Đã tải xong vào thư mục OmniSaver!"
+        }
 
         return item
     }
 
-    func startDownloadBatch(mediaInfo: ExtractedMediaInfo, options: [MediaOption]) async throws -> [DownloadedItem] {
+    func startDownloadBatch(
+        mediaInfo: ExtractedMediaInfo,
+        options: [MediaOption],
+        saveToPrivateVault: Bool = false
+    ) async throws -> [DownloadedItem] {
         guard !options.isEmpty else {
             throw NSError(
                 domain: "OmniDownloadManager",
@@ -131,6 +220,9 @@ final class OmniDownloadManager: ObservableObject {
         }
 
         ensureDownloadsDirectoryExists()
+        ensureVaultDirectoryExists()
+        lastFailedBatchItems = []
+        lastFailedMediaInfo = nil
         isDownloading = true
         progress = 0.01
         statusMessage = "Đang chuẩn bị tải trọn bộ \(options.count) Story / Video..."
@@ -140,6 +232,8 @@ final class OmniDownloadManager: ObservableObject {
         }
 
         var downloadedBatch: [DownloadedItem] = []
+        var failedOptions: [MediaOption] = []
+        var lastCaughtError: Error? = nil
         let totalCount = options.count
         let spanPerItem = 1.0 / Double(totalCount)
 
@@ -149,31 +243,56 @@ final class OmniDownloadManager: ObservableObject {
             statusMessage = "\(prefix)Đang tải \(option.qualityLabel)..."
             progress = max(0.01, startFrac)
 
-            let item = try await performSingleDownload(
-                mediaInfo: mediaInfo,
-                option: option,
-                statusPrefix: prefix,
-                progressStart: startFrac,
-                progressSpan: spanPerItem
-            )
-            downloadedBatch.append(item)
+            do {
+                let item = try await performSingleDownload(
+                    mediaInfo: mediaInfo,
+                    option: option,
+                    statusPrefix: prefix,
+                    progressStart: startFrac,
+                    progressSpan: spanPerItem,
+                    saveToPrivateVault: saveToPrivateVault
+                )
+                downloadedBatch.append(item)
+            } catch {
+                failedOptions.append(option)
+                lastCaughtError = error
+            }
+        }
+
+        if !failedOptions.isEmpty {
+            lastFailedBatchItems = failedOptions
+            lastFailedMediaInfo = mediaInfo
+        }
+
+        if downloadedBatch.isEmpty, let err = lastCaughtError {
+            throw err
         }
 
         progress = 1.0
-        let savedCount = downloadedBatch.filter { $0.savedToPhotos }.count
-        statusMessage = savedCount > 0
-            ? "Đã tải trọn bộ \(downloadedBatch.count)/\(totalCount) mục & lưu vào Thư viện Ảnh!"
-            : "Đã tải trọn bộ \(downloadedBatch.count)/\(totalCount) mục vào OmniSaver!"
+        if !failedOptions.isEmpty {
+            statusMessage = "Đã tải \(downloadedBatch.count)/\(totalCount) mục (\(failedOptions.count) mục lỗi có thể thử lại)."
+        } else if saveToPrivateVault {
+            statusMessage = "Đã tải trọn bộ \(downloadedBatch.count)/\(totalCount) mục vào Kho Bí mật 🔒!"
+        } else {
+            let savedCount = downloadedBatch.filter { $0.savedToPhotos }.count
+            statusMessage = savedCount > 0
+                ? "Đã tải trọn bộ \(downloadedBatch.count)/\(totalCount) mục & lưu vào Thư viện Ảnh!"
+                : "Đã tải trọn bộ \(downloadedBatch.count)/\(totalCount) mục vào OmniSaver!"
+        }
 
         return downloadedBatch
     }
 
-    func startMultiUrlBatchDownload(urls: [String]) async -> (succeeded: [DownloadedItem], failedCount: Int) {
+    func startMultiUrlBatchDownload(
+        urls: [String],
+        saveToPrivateVault: Bool = false
+    ) async -> (succeeded: [DownloadedItem], failedCount: Int) {
         guard !urls.isEmpty else {
             return ([], 0)
         }
 
         ensureDownloadsDirectoryExists()
+        ensureVaultDirectoryExists()
         isDownloading = true
         progress = 0.01
         statusMessage = "Đang chuẩn bị tải hàng loạt \(urls.count) link..."
@@ -204,7 +323,7 @@ final class OmniDownloadManager: ObservableObject {
                     batchCandidates.allSatisfy({ $0.mediaType == .image })
                 let isMixedPostCarousel = !isStoryUrl &&
                     batchCandidates.count >= 2 &&
-                    (info.platform == .instagram || info.platform == .tiktok || info.platform == .threads || info.platform == .xTwitter)
+                    (info.platform == .instagram || info.platform == .tiktok || info.platform == .douyin || info.platform == .threads || info.platform == .xTwitter || info.platform == .reddit || info.platform == .pinterest)
 
                 if isPhotoCarousel || isMixedPostCarousel {
                     optionsToDownload = batchCandidates
@@ -232,7 +351,8 @@ final class OmniDownloadManager: ObservableObject {
                             option: opt,
                             statusPrefix: stepPrefix,
                             progressStart: subStartFrac,
-                            progressSpan: subSpan
+                            progressSpan: subSpan,
+                            saveToPrivateVault: saveToPrivateVault
                         )
                         succeeded.append(item)
                         linkDownloadedAny = true
@@ -254,9 +374,13 @@ final class OmniDownloadManager: ObservableObject {
         progress = 1.0
         let savedCount = succeeded.filter { $0.savedToPhotos }.count
         if failedCount == 0 {
-            statusMessage = savedCount > 0
-                ? "Đã tải xong \(succeeded.count) mục từ \(totalUrls) link & lưu vào Ảnh!"
-                : "Đã tải xong \(succeeded.count) mục từ \(totalUrls) link vào OmniSaver!"
+            if saveToPrivateVault {
+                statusMessage = "Đã tải xong \(succeeded.count) mục từ \(totalUrls) link vào Kho Bí mật 🔒!"
+            } else {
+                statusMessage = savedCount > 0
+                    ? "Đã tải xong \(succeeded.count) mục từ \(totalUrls) link & lưu vào Ảnh!"
+                    : "Đã tải xong \(succeeded.count) mục từ \(totalUrls) link vào OmniSaver!"
+            }
         } else {
             statusMessage = "Hoàn tất: Tải thành công \(succeeded.count) mục (\(failedCount)/\(totalUrls) link lỗi)."
         }
@@ -269,10 +393,13 @@ final class OmniDownloadManager: ObservableObject {
         option: MediaOption,
         statusPrefix: String,
         progressStart: Double,
-        progressSpan: Double
+        progressSpan: Double,
+        saveToPrivateVault: Bool = false
     ) async throws -> DownloadedItem {
         let safeFileName = buildSafeFileName(mediaInfo: mediaInfo, option: option)
-        let finalFile = downloadsDirectory.appendingPathComponent(safeFileName)
+        let targetDirectory = saveToPrivateVault ? privateVaultDirectory : downloadsDirectory
+        let relativePrefix = saveToPrivateVault ? "OmniSaverVault" : "OmniSaver"
+        let finalFile = targetDirectory.appendingPathComponent(safeFileName)
         let fm = FileManager.default
         try? fm.removeItem(at: finalFile)
 
@@ -299,7 +426,11 @@ final class OmniDownloadManager: ObservableObject {
                 customHeaders: option.customHeaders,
                 mediaType: .video
             )
-            try await downloadFileWithProgress(request: videoRequest, destination: tempVideo) { [weak self] frac in
+            try await downloadFileWithRetry(
+                request: videoRequest,
+                destination: tempVideo,
+                statusPrefix: statusPrefix
+            ) { [weak self] frac in
                 Task { @MainActor in
                     guard let self = self else { return }
                     let localProgress = min(0.72, max(0.02, frac * 0.72))
@@ -326,7 +457,11 @@ final class OmniDownloadManager: ObservableObject {
                 mediaType: .audio
             ) {
                 do {
-                    try await downloadFileWithProgress(request: audioRequest, destination: tempAudio) { [weak self] frac in
+                    try await downloadFileWithRetry(
+                        request: audioRequest,
+                        destination: tempAudio,
+                        statusPrefix: statusPrefix
+                    ) { [weak self] frac in
                         Task { @MainActor in
                             guard let self = self else { return }
                             let localProgress = min(0.90, max(0.72, 0.72 + frac * 0.18))
@@ -371,7 +506,11 @@ final class OmniDownloadManager: ObservableObject {
                 customHeaders: option.customHeaders,
                 mediaType: option.mediaType
             )
-            try await downloadFileWithProgress(request: request, destination: tempSingle) { [weak self] frac in
+            try await downloadFileWithRetry(
+                request: request,
+                destination: tempSingle,
+                statusPrefix: statusPrefix
+            ) { [weak self] frac in
                 Task { @MainActor in
                     guard let self = self else { return }
                     let localProgress = min(0.95, max(0.02, frac * 0.95))
@@ -436,9 +575,14 @@ final class OmniDownloadManager: ObservableObject {
             )
         }
 
-        // 4. Save to iOS Photos Library if Video or Image (97% -> 100% of span)
-        statusMessage = "\(statusPrefix)Đang lưu vào Thư viện Ảnh..."
-        let savedToPhotos = await saveToPhotoLibraryIfApplicable(fileURL: finalFile, mediaType: option.mediaType)
+        // 4. Save to iOS Photos Library if public Video/Image (97% -> 100% of span)
+        let savedToPhotos: Bool
+        if saveToPrivateVault {
+            savedToPhotos = false
+        } else {
+            statusMessage = "\(statusPrefix)Đang lưu vào Thư viện Ảnh..."
+            savedToPhotos = await saveToPhotoLibraryIfApplicable(fileURL: finalFile, mediaType: option.mediaType)
+        }
 
         let baseTitle = mediaInfo.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "\(mediaInfo.platform.displayName) Video"
@@ -469,13 +613,19 @@ final class OmniDownloadManager: ObservableObject {
             platformName: mediaInfo.platform.displayName,
             qualityLabel: option.qualityLabel,
             fileName: safeFileName,
-            localRelativePath: "OmniSaver/\(safeFileName)",
+            localRelativePath: "\(relativePrefix)/\(safeFileName)",
             fileSizeBytes: finalSize,
             createdAt: Date(),
             savedToPhotos: savedToPhotos,
-            mediaType: option.mediaType
+            mediaType: option.mediaType,
+            isPrivateVault: saveToPrivateVault
         )
 
+        DownloadedLedgerStore.shared.markDownloaded(
+            url: option.url,
+            platform: mediaInfo.platform,
+            mediaType: option.mediaType
+        )
         downloadedItems.insert(item, at: 0)
         persistHistory()
 
@@ -533,6 +683,10 @@ final class OmniDownloadManager: ObservableObject {
             case .facebook: return "Facebook"
             case .instagram: return "Instagram"
             case .tiktok: return "TikTok"
+            case .douyin: return "Douyin"
+            case .youtube: return "YouTube"
+            case .pinterest: return "Pinterest"
+            case .reddit: return "Reddit"
             case .xTwitter: return "X"
             case .threads: return "Threads"
             case .unknown: return "Other"
@@ -637,9 +791,51 @@ final class OmniDownloadManager: ObservableObject {
         case .facebook: return "https://www.facebook.com/"
         case .instagram: return "https://www.instagram.com/"
         case .tiktok: return "https://www.tiktok.com/"
+        case .douyin: return "https://www.douyin.com/"
+        case .youtube: return "https://www.youtube.com/"
+        case .pinterest: return "https://www.pinterest.com/"
+        case .reddit: return "https://www.reddit.com/"
         case .xTwitter: return "https://x.com/"
         case .threads: return "https://www.threads.net/"
         case .unknown: return ""
+        }
+    }
+
+    private func isTransientDownloadError(_ error: Error) -> Bool {
+        if let urlError = error as? URLError {
+            return urlError.code != .cancelled
+        }
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain {
+            return nsErr.code != NSURLErrorCancelled
+        }
+        if nsErr.domain == "OmniDownloadManager" {
+            return nsErr.code == 429 || (500...599).contains(nsErr.code)
+        }
+        return false
+    }
+
+    private func downloadFileWithRetry(
+        request: URLRequest,
+        destination: URL,
+        maxAttempts: Int = 3,
+        statusPrefix: String,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        var attempt = 1
+        while true {
+            do {
+                try await downloadFileWithProgress(request: request, destination: destination, onProgress: onProgress)
+                return
+            } catch {
+                guard attempt < maxAttempts && isTransientDownloadError(error) else {
+                    throw error
+                }
+                statusMessage = "\(statusPrefix)Mạng chập chờn, tự thử lại (\(attempt)/\(maxAttempts))..."
+                let delaySeconds: Double = attempt == 1 ? 1.5 : 3.0
+                try await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+                attempt += 1
+            }
         }
     }
 

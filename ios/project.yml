@@ -29,8 +29,13 @@ targets:
         CFBundleDisplayName: OmniSaver
         CFBundleName: OmniSaver
         CFBundleIdentifier: com.omnisaver.videodownloader.ios
-        CFBundleShortVersionString: "2.7.3"
-        CFBundleVersion: "15"
+        CFBundleShortVersionString: "2.8.0"
+        CFBundleVersion: "16"
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: com.omnisaver.videodownloader.ios
+            CFBundleURLSchemes:
+              - omnisaver
         LSRequiresIPhoneOS: true
         UILaunchScreen:
           UIColorName: ""
@@ -49,6 +54,7 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         NSPhotoLibraryAddUsageDescription: "OmniSaver cần quyền thêm video Full HD 1080p và ảnh vừa tải vào Thư viện Ảnh của thiết bị."
         NSPhotoLibraryUsageDescription: "OmniSaver cần quyền truy cập Thư viện Ảnh để lưu các video đã tải về máy."
+        NSFaceIDUsageDescription: "OmniSaver sử dụng Face ID / Touch ID để bảo vệ Kho Bí mật của bạn."
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         NSAppTransportSecurity:
@@ -57,8 +63,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.omnisaver.videodownloader.ios
         PRODUCT_NAME: OmniSaverIOS
-        MARKETING_VERSION: "2.7.3"
-        CURRENT_PROJECT_VERSION: "15"
+        MARKETING_VERSION: "2.8.0"
+        CURRENT_PROJECT_VERSION: "16"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         GENERATE_INFOPLIST_FILE: NO

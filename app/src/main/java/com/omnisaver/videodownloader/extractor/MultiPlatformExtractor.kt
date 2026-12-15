@@ -11,8 +11,10 @@ import com.omnisaver.videodownloader.util.UrlDetector
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.math.BigInteger
@@ -209,9 +211,8 @@ class MultiPlatformExtractor(private val context: Context) {
                 lower.contains("/videos") || lower.contains("fb.watch") || lower.contains("/share/v") ||
                 lower.contains("/share/r")
             SocialPlatform.INSTAGRAM -> lower.contains("/reel") || lower.contains("/tv/") || lower.contains("/stories/")
-            SocialPlatform.TIKTOK -> true
-            SocialPlatform.THREADS -> false
-            SocialPlatform.X_TWITTER -> false
+            SocialPlatform.TIKTOK, SocialPlatform.DOUYIN, SocialPlatform.YOUTUBE -> true
+            SocialPlatform.PINTEREST, SocialPlatform.REDDIT, SocialPlatform.THREADS, SocialPlatform.X_TWITTER -> false
             SocialPlatform.UNKNOWN -> true
         }
     }
@@ -224,6 +225,10 @@ class MultiPlatformExtractor(private val context: Context) {
         return when (platform) {
             SocialPlatform.X_TWITTER -> extractTwitterDirect(originalInput, cleanUrl)
             SocialPlatform.TIKTOK -> extractTikTokDirect(originalInput, cleanUrl)
+            SocialPlatform.DOUYIN -> extractDouyinDirect(originalInput, cleanUrl)
+            SocialPlatform.YOUTUBE -> extractYouTubeDirect(originalInput, cleanUrl)
+            SocialPlatform.PINTEREST -> extractPinterestDirect(originalInput, cleanUrl)
+            SocialPlatform.REDDIT -> extractRedditDirect(originalInput, cleanUrl)
             SocialPlatform.FACEBOOK -> extractFacebookDirect(originalInput, cleanUrl)
             SocialPlatform.INSTAGRAM -> extractInstagramDirect(originalInput, cleanUrl)
             SocialPlatform.THREADS -> extractThreadsDirect(originalInput, cleanUrl)
@@ -914,6 +919,673 @@ class MultiPlatformExtractor(private val context: Context) {
         }
 
         return null
+    }
+
+    /**
+     * Pinterest extractor: resolves `pin.it` shortlinks, fetches Pin HTML, and pulls HD `.mp4` videos
+     * plus original `/originals/` image URLs.
+     */
+    private fun extractPinterestDirect(originalInput: String, cleanUrl: String): ExtractedMediaInfo? {
+        val cookie = authCookieStore.getEffectiveCookie(SocialPlatform.PINTEREST, cleanUrl)
+        val headers = buildMediaHeaders(SocialPlatform.PINTEREST, cookie)
+        val resolvedUrl = if (cleanUrl.contains("pin.it", ignoreCase = true)) {
+            resolveRedirectUrl(cleanUrl, DESKTOP_CHROME_UA)
+        } else {
+            cleanUrl
+        }
+
+        val req = Request.Builder()
+            .url(resolvedUrl)
+            .header("User-Agent", DESKTOP_CHROME_UA)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "en-US,en;q=0.9,vi;q=0.8")
+            .apply { if (cookie.isNotBlank()) header("Cookie", cookie) }
+            .get()
+            .build()
+
+        val html = runCatching {
+            httpClient.newCall(req).execute().use { if (it.isSuccessful) it.body?.string() else null }
+        }.getOrNull() ?: return null
+
+        val unescaped = unescapeHtmlAndJson(html)
+        val seen = HashSet<String>()
+        val options = mutableListOf<MediaOption>()
+
+        val videoMatches = Regex("""(https?:[^"'\s<>\\]+\.pinimg\.com[^"'\s<>\\]+\.mp4[^"'\s<>\\]*)""", RegexOption.IGNORE_CASE)
+            .findAll(unescaped)
+            .map { sanitizeCandidateUrl(it.groupValues[1]) }
+            .distinct()
+            .sortedByDescending { u ->
+                when {
+                    u.contains("720p", ignoreCase = true) || u.contains("_1080", ignoreCase = true) -> 2
+                    u.contains("hls", ignoreCase = true) -> 0
+                    else -> 1
+                }
+            }
+            .toList()
+
+        for (vUrl in videoMatches) {
+            if (!vUrl.startsWith("http") || vUrl.contains(".m3u8", ignoreCase = true)) continue
+            if (!seen.add(vUrl)) continue
+            val is720 = vUrl.contains("720p", ignoreCase = true)
+            options.add(
+                MediaOption(
+                    url = vUrl,
+                    qualityLabel = if (is720) "Pin Video HD 720p (MP4)" else "Pin Video Gốc (MP4)",
+                    extension = "mp4",
+                    mediaType = MediaType.VIDEO,
+                    isHighestQuality = options.isEmpty(),
+                    isNoWatermark = true,
+                    customHeaders = headers
+                )
+            )
+        }
+
+        val origImages = ArrayList<String>()
+        Regex(""""orig"\s*:\s*\{[^{}]*"url"\s*:\s*"(https?:[^"]+)"""").findAll(unescaped).forEach {
+            origImages.add(sanitizeCandidateUrl(it.groupValues[1]))
+        }
+        Regex("""https?://i\.pinimg\.com/originals/[^\s"'<>]+""", RegexOption.IGNORE_CASE).findAll(unescaped).forEach {
+            origImages.add(sanitizeCandidateUrl(it.value))
+        }
+        val ogImage = extractMetaContent(html, "og:image")
+        if (ogImage.contains("pinimg.com", ignoreCase = true)) {
+            val upgraded = ogImage.replace(Regex("""/(?:236x|474x|564x|736x)/"""), "/originals/")
+            origImages.add(upgraded)
+            if (upgraded != ogImage) origImages.add(ogImage)
+        }
+
+        val hasVideo = options.any { it.mediaType == MediaType.VIDEO }
+        var photoIdx = 0
+        for (imgUrl in origImages) {
+            if (!imgUrl.startsWith("http") || imgUrl.endsWith(".mp4", ignoreCase = true)) continue
+            if (!seen.add(imgUrl.substringBefore('?'))) continue
+            photoIdx++
+            options.add(
+                MediaOption(
+                    url = imgUrl,
+                    qualityLabel = when {
+                        hasVideo -> "Ảnh bìa Pin (JPG)"
+                        photoIdx == 1 -> "Ảnh gốc HD (JPG)"
+                        else -> "Ảnh Pin #$photoIdx (JPG)"
+                    },
+                    extension = "jpg",
+                    mediaType = MediaType.IMAGE,
+                    isHighestQuality = !hasVideo && photoIdx == 1,
+                    isNoWatermark = true,
+                    customHeaders = headers
+                )
+            )
+            if (photoIdx >= 10) break
+        }
+
+        if (options.isEmpty()) return null
+        val title = extractMetaContent(html, "og:title")
+            .ifBlank { extractHtmlTagTitle(html) }
+            .ifBlank { "Pinterest Pin" }
+        val thumb = options.firstOrNull { it.mediaType == MediaType.IMAGE }?.url ?: ogImage
+
+        return ExtractedMediaInfo(
+            originalUrl = originalInput,
+            cleanUrl = resolvedUrl,
+            platform = SocialPlatform.PINTEREST,
+            title = title,
+            author = "Pinterest",
+            thumbnailUrl = thumb,
+            durationSeconds = 0L,
+            options = options
+        )
+    }
+
+    /**
+     * Reddit extractor: resolves `redd.it` / `/s/` share URLs, parses `.json?raw_json=1` + `DASHPlaylist.mpd`
+     * so Reddit `v.redd.it` videos get paired with their exact `DASH_AUDIO_*.mp4` track for seamless muxing.
+     */
+    private fun extractRedditDirect(originalInput: String, cleanUrl: String): ExtractedMediaInfo? {
+        val cookie = authCookieStore.getEffectiveCookie(SocialPlatform.REDDIT, cleanUrl)
+        val headers = buildMediaHeaders(SocialPlatform.REDDIT, cookie)
+        val resolved = if (cleanUrl.contains("redd.it/", ignoreCase = true) || cleanUrl.contains("/s/", ignoreCase = true)) {
+            resolveRedirectUrl(cleanUrl, DESKTOP_CHROME_UA)
+        } else {
+            cleanUrl
+        }
+
+        val baseNoQuery = resolved.substringBefore('?').substringBefore('#').trimEnd('/')
+        if (!baseNoQuery.contains("reddit.com", ignoreCase = true)) return null
+        val jsonUrl = if (baseNoQuery.endsWith(".json", ignoreCase = true)) {
+            "$baseNoQuery?raw_json=1"
+        } else {
+            "$baseNoQuery.json?raw_json=1"
+        }
+
+        val jsonStr = runCatching {
+            val req = Request.Builder()
+                .url(jsonUrl)
+                .header("User-Agent", DESKTOP_CHROME_UA)
+                .header("Accept", "application/json")
+                .apply { if (cookie.isNotBlank()) header("Cookie", cookie) }
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { if (it.isSuccessful) it.body?.string() else null }
+        }.getOrNull() ?: return null
+
+        val listing = runCatching { JSONArray(jsonStr) }.getOrNull() ?: return null
+        val rawPostData = listing.optJSONObject(0)
+            ?.optJSONObject("data")
+            ?.optJSONArray("children")
+            ?.optJSONObject(0)
+            ?.optJSONObject("data") ?: return null
+        val postData = rawPostData.optJSONArray("crosspost_parent_list")?.optJSONObject(0) ?: rawPostData
+
+        val title = rawPostData.optString("title", "").trim().ifBlank { "Reddit Post" }
+        val subreddit = rawPostData.optString("subreddit_name_prefixed", "Reddit")
+        val authorName = rawPostData.optString("author", "").trim()
+        val author = if (authorName.isNotBlank()) "$subreddit • u/$authorName" else subreddit
+        val options = mutableListOf<MediaOption>()
+        var thumbUrl = rawPostData.optString("thumbnail", "").takeIf { it.startsWith("http") }.orEmpty()
+
+        val redditVideo = postData.optJSONObject("secure_media")?.optJSONObject("reddit_video")
+            ?: postData.optJSONObject("media")?.optJSONObject("reddit_video")
+
+        if (redditVideo != null) {
+            val durationSec = redditVideo.optLong("duration", 0L)
+            val fallbackUrl = redditVideo.optString("fallback_url", "").replace("&amp;", "&").trim()
+            val dashUrl = redditVideo.optString("dash_url", "").replace("&amp;", "&").trim()
+            val baseMediaDir = fallbackUrl.substringBeforeLast('/', dashUrl.substringBeforeLast('/', "")).trimEnd('/')
+
+            var dashAudioUrl: String? = null
+            val mpdVideos = ArrayList<Triple<String, Int, String>>() // (url, height, label)
+
+            if (dashUrl.startsWith("http")) {
+                val mpdXml = runCatching {
+                    val mpdReq = Request.Builder().url(dashUrl).header("User-Agent", DESKTOP_CHROME_UA).get().build()
+                    httpClient.newCall(mpdReq).execute().use { if (it.isSuccessful) it.body?.string() else null }
+                }.getOrNull().orEmpty()
+
+                if (mpdXml.isNotBlank()) {
+                    val adaptRegex = Regex("""<AdaptationSet\b([^>]*)>([\s\S]*?)</AdaptationSet>""", RegexOption.IGNORE_CASE)
+                    val repRegex = Regex("""<Representation\b([^>]*)>((?:(?!</Representation>)[\s\S])*?)</Representation>""", RegexOption.IGNORE_CASE)
+                    val baseTagRegex = Regex("""<BaseURL>\s*([^<\s"']+)\s*</BaseURL>""", RegexOption.IGNORE_CASE)
+                    val urlPrefix = if (baseMediaDir.isNotEmpty()) "$baseMediaDir/" else ""
+
+                    var bestAudioBw = -1L
+                    for (am in adaptRegex.findAll(mpdXml)) {
+                        val adaptAttrs = am.groupValues[1].lowercase(Locale.ROOT)
+                        val body = am.groupValues[2]
+                        for (rm in repRegex.findAll(body)) {
+                            val repAttrs = rm.groupValues[1]
+                            val repBase = baseTagRegex.find(rm.groupValues[2])?.groupValues?.getOrNull(1)?.replace("&amp;", "&") ?: continue
+                            val fullMediaUrl = if (repBase.startsWith("http")) repBase else "$urlPrefix$repBase"
+                            val combined = "$adaptAttrs ${repAttrs.lowercase(Locale.ROOT)}"
+                            if (combined.contains("audio") || combined.contains("mp4a")) {
+                                val bw = Regex("""bandwidth\s*=\s*"(\d+)"""").find(repAttrs)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 64000L
+                                if (bw > bestAudioBw) {
+                                    bestAudioBw = bw
+                                    dashAudioUrl = fullMediaUrl
+                                }
+                            } else if (combined.contains("video")) {
+                                val h = Regex("""\bheight\s*=\s*"(\d+)"""").find(repAttrs)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                                val lbl = when {
+                                    h >= 1080 -> "Full HD 1080p (MP4)"
+                                    h >= 720 -> "HD 720p (MP4)"
+                                    h > 0 -> "SD ${h}p (MP4)"
+                                    else -> "Reddit Video (MP4)"
+                                }
+                                mpdVideos.add(Triple(fullMediaUrl, h, lbl))
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (dashAudioUrl.isNullOrBlank() && redditVideo.optBoolean("has_audio", true) && baseMediaDir.isNotEmpty()) {
+                for (audioCandidate in listOf("$baseMediaDir/DASH_AUDIO_128.mp4", "$baseMediaDir/DASH_AUDIO_64.mp4", "$baseMediaDir/DASH_audio.mp4")) {
+                    val ok = runCatching {
+                        val headReq = Request.Builder().url(audioCandidate).head().header("User-Agent", DESKTOP_CHROME_UA).build()
+                        httpClient.newCall(headReq).execute().use { it.isSuccessful }
+                    }.getOrDefault(false)
+                    if (ok) {
+                        dashAudioUrl = audioCandidate
+                        break
+                    }
+                }
+            }
+
+            if (mpdVideos.isNotEmpty()) {
+                val sorted = mpdVideos.sortedByDescending { it.second }
+                sorted.forEachIndexed { idx, (vUrl, _, lbl) ->
+                    options.add(
+                        MediaOption(
+                            url = vUrl,
+                            qualityLabel = lbl,
+                            extension = "mp4",
+                            mediaType = MediaType.VIDEO,
+                            isHighestQuality = idx == 0,
+                            isNoWatermark = true,
+                            customHeaders = headers,
+                            audioUrl = dashAudioUrl
+                        )
+                    )
+                }
+            } else if (fallbackUrl.startsWith("http")) {
+                val h = redditVideo.optInt("height", 720)
+                options.add(
+                    MediaOption(
+                        url = fallbackUrl,
+                        qualityLabel = if (h >= 1080) "Full HD 1080p (MP4)" else "HD ${h}p (MP4)",
+                        extension = "mp4",
+                        mediaType = MediaType.VIDEO,
+                        isHighestQuality = true,
+                        isNoWatermark = true,
+                        customHeaders = headers,
+                        audioUrl = dashAudioUrl
+                    )
+                )
+            }
+
+            if (!dashAudioUrl.isNullOrBlank()) {
+                options.add(
+                    MediaOption(
+                        url = dashAudioUrl,
+                        qualityLabel = "Âm thanh gốc (M4A)",
+                        extension = "m4a",
+                        mediaType = MediaType.AUDIO,
+                        isHighestQuality = false,
+                        isNoWatermark = true,
+                        customHeaders = headers
+                    )
+                )
+            }
+
+            if (options.isNotEmpty()) {
+                return ExtractedMediaInfo(
+                    originalUrl = originalInput,
+                    cleanUrl = resolved,
+                    platform = SocialPlatform.REDDIT,
+                    title = title,
+                    author = author,
+                    thumbnailUrl = thumbUrl,
+                    durationSeconds = durationSec,
+                    options = options
+                )
+            }
+        }
+
+        // Reddit Gallery (`is_gallery`)
+        if (postData.optBoolean("is_gallery", false)) {
+            val galleryItems = postData.optJSONObject("gallery_data")?.optJSONArray("items")
+            val metadata = postData.optJSONObject("media_metadata")
+            if (galleryItems != null && metadata != null) {
+                for (i in 0 until galleryItems.length()) {
+                    val mediaId = galleryItems.optJSONObject(i)?.optString("media_id").orEmpty()
+                    val metaObj = metadata.optJSONObject(mediaId) ?: continue
+                    val rawImgUrl = metaObj.optJSONObject("s")?.optString("u", "")
+                        ?.ifBlank { metaObj.optJSONObject("s")?.optString("gif", "").orEmpty() }
+                        .orEmpty()
+                        .replace("&amp;", "&")
+                    if (rawImgUrl.startsWith("http")) {
+                        if (thumbUrl.isBlank()) thumbUrl = rawImgUrl
+                        val ext = if (rawImgUrl.contains(".png", ignoreCase = true)) "png" else "jpg"
+                        options.add(
+                            MediaOption(
+                                url = rawImgUrl,
+                                qualityLabel = "Ảnh Slide #${i + 1} (${ext.uppercase(Locale.ROOT)})",
+                                extension = ext,
+                                mediaType = MediaType.IMAGE,
+                                isHighestQuality = options.isEmpty(),
+                                isNoWatermark = true,
+                                customHeaders = headers
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        // Single Reddit Photo
+        if (options.isEmpty()) {
+            val directImg = postData.optString("url_overridden_by_dest", "")
+                .ifBlank { postData.optString("url", "") }
+                .replace("&amp;", "&")
+            val lowerImg = directImg.substringBefore('?').lowercase(Locale.ROOT)
+            if (directImg.startsWith("http") &&
+                (postData.optString("post_hint") == "image" ||
+                    lowerImg.endsWith(".jpg") || lowerImg.endsWith(".jpeg") ||
+                    lowerImg.endsWith(".png") || lowerImg.endsWith(".webp"))
+            ) {
+                if (thumbUrl.isBlank()) thumbUrl = directImg
+                val ext = if (lowerImg.endsWith(".png")) "png" else "jpg"
+                options.add(
+                    MediaOption(
+                        url = directImg,
+                        qualityLabel = "Ảnh gốc HD (${ext.uppercase(Locale.ROOT)})",
+                        extension = ext,
+                        mediaType = MediaType.IMAGE,
+                        isHighestQuality = true,
+                        isNoWatermark = true,
+                        customHeaders = headers
+                    )
+                )
+            }
+        }
+
+        if (options.isEmpty()) return null
+        return ExtractedMediaInfo(
+            originalUrl = originalInput,
+            cleanUrl = resolved,
+            platform = SocialPlatform.REDDIT,
+            title = title,
+            author = author,
+            thumbnailUrl = thumbUrl,
+            durationSeconds = 0L,
+            options = options
+        )
+    }
+
+    /**
+     * Douyin extractor: resolves `v.douyin.com` shortlinks, parses `iesdouyin.com/share/video/<awemeId>/`
+     * `_ROUTER_DATA` (stripping `playwm` watermark), with TikWM API fallback.
+     */
+    private fun extractDouyinDirect(originalInput: String, cleanUrl: String): ExtractedMediaInfo? {
+        val cookie = authCookieStore.getEffectiveCookie(SocialPlatform.DOUYIN, cleanUrl)
+        val headers = buildMediaHeaders(SocialPlatform.DOUYIN, cookie)
+        val resolved = if (cleanUrl.contains("v.douyin.com", ignoreCase = true)) {
+            resolveRedirectUrl(cleanUrl, MOBILE_SAFARI_UA)
+        } else {
+            cleanUrl
+        }
+
+        val awemeId = Regex("""/(?:video|note)/(\d{15,22})""").find(resolved)?.groupValues?.getOrNull(1)
+            ?: Regex("""[?&]modal_id=(\d{15,22})""").find(resolved)?.groupValues?.getOrNull(1)
+
+        if (!awemeId.isNullOrBlank()) {
+            val shareHtml = runCatching {
+                val req = Request.Builder()
+                    .url("https://www.iesdouyin.com/share/video/$awemeId/")
+                    .header("User-Agent", MOBILE_SAFARI_UA)
+                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    .apply { if (cookie.isNotBlank()) header("Cookie", cookie) }
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { if (it.isSuccessful) it.body?.string() else null }
+            }.getOrNull().orEmpty()
+
+            if (shareHtml.isNotBlank()) {
+                val routerMatch = Regex("""_ROUTER_DATA\s*=\s*(\{[\s\S]*?\})\s*;?\s*</script>""").find(shareHtml)?.groupValues?.getOrNull(1)
+                if (!routerMatch.isNullOrBlank()) {
+                    val routerJson = runCatching { JSONObject(routerMatch) }.getOrNull()
+                    val loaderData = routerJson?.optJSONObject("loaderData")
+                    var itemInfo: JSONObject? = null
+                    if (loaderData != null) {
+                        val keys = loaderData.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            val candidate = loaderData.optJSONObject(k)
+                                ?.optJSONObject("videoInfoRes")
+                                ?.optJSONArray("item_list")
+                                ?.optJSONObject(0)
+                            if (candidate != null) {
+                                itemInfo = candidate
+                                break
+                            }
+                        }
+                    }
+
+                    if (itemInfo != null) {
+                        val desc = itemInfo.optString("desc", "").trim().ifBlank { "Douyin #$awemeId" }
+                        val author = itemInfo.optJSONObject("author")?.optString("nickname", "").orEmpty().ifBlank { "Douyin Creator" }
+                        val options = mutableListOf<MediaOption>()
+
+                        val images = itemInfo.optJSONArray("images")
+                        if (images != null && images.length() > 0) {
+                            for (i in 0 until images.length()) {
+                                val u = images.optJSONObject(i)?.optJSONArray("url_list")?.optString(0, "").orEmpty()
+                                if (u.startsWith("http")) {
+                                    options.add(
+                                        MediaOption(
+                                            url = u,
+                                            qualityLabel = "Ảnh Slide #${i + 1}",
+                                            extension = "jpg",
+                                            mediaType = MediaType.IMAGE,
+                                            isHighestQuality = (i == 0),
+                                            isNoWatermark = true,
+                                            customHeaders = headers
+                                        )
+                                    )
+                                }
+                            }
+                        }
+
+                        val rawPlayUrl = itemInfo.optJSONObject("video")
+                            ?.optJSONObject("play_addr")
+                            ?.optJSONArray("url_list")
+                            ?.optString(0, "")
+                            .orEmpty()
+                        if (options.isEmpty() && rawPlayUrl.startsWith("http")) {
+                            val noWmUrl = rawPlayUrl.replace("/playwm/", "/play/")
+                            options.add(
+                                MediaOption(
+                                    url = noWmUrl,
+                                    qualityLabel = "Full HD (Không Logo)",
+                                    extension = "mp4",
+                                    mediaType = MediaType.VIDEO,
+                                    isHighestQuality = true,
+                                    isNoWatermark = true,
+                                    customHeaders = headers
+                                )
+                            )
+                        }
+
+                        val musicUrl = itemInfo.optJSONObject("music")
+                            ?.optJSONObject("play_url")
+                            ?.optJSONArray("url_list")
+                            ?.optString(0, "")
+                            .orEmpty()
+                        if (musicUrl.startsWith("http")) {
+                            options.add(
+                                MediaOption(
+                                    url = musicUrl,
+                                    qualityLabel = "Nhạc nền gốc (MP3)",
+                                    extension = "mp3",
+                                    mediaType = MediaType.AUDIO,
+                                    isHighestQuality = false,
+                                    isNoWatermark = true,
+                                    customHeaders = headers
+                                )
+                            )
+                        }
+
+                        val coverUrl = itemInfo.optJSONObject("video")
+                            ?.optJSONObject("cover")
+                            ?.optJSONArray("url_list")
+                            ?.optString(0, "")
+                            .orEmpty()
+                        if (options.isNotEmpty()) {
+                            return ExtractedMediaInfo(
+                                originalUrl = originalInput,
+                                cleanUrl = resolved,
+                                platform = SocialPlatform.DOUYIN,
+                                title = desc,
+                                author = author,
+                                thumbnailUrl = coverUrl,
+                                durationSeconds = itemInfo.optLong("duration", 0L) / 1000L,
+                                options = options
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        return extractTikTokDirect(originalInput, resolved)?.copy(platform = SocialPlatform.DOUYIN)
+    }
+
+    /**
+     * YouTube / YouTube Shorts extractor via iOS Innertube `/youtubei/v1/player` JSON endpoint.
+     */
+    private fun extractYouTubeDirect(originalInput: String, cleanUrl: String): ExtractedMediaInfo? {
+        val videoId = Regex("""/shorts/([A-Za-z0-9_-]{11})""").find(cleanUrl)?.groupValues?.getOrNull(1)
+            ?: Regex("""youtu\.be/([A-Za-z0-9_-]{11})""").find(cleanUrl)?.groupValues?.getOrNull(1)
+            ?: Regex("""[?&]v=([A-Za-z0-9_-]{11})""").find(cleanUrl)?.groupValues?.getOrNull(1)
+            ?: return null
+
+        val payload = JSONObject().apply {
+            put("videoId", videoId)
+            put(
+                "context",
+                JSONObject().put(
+                    "client",
+                    JSONObject().apply {
+                        put("clientName", "IOS")
+                        put("clientVersion", "19.29.1")
+                        put("deviceMake", "Apple")
+                        put("deviceModel", "iPhone16,2")
+                        put("hl", "vi")
+                        put("gl", "VN")
+                    }
+                )
+            )
+        }
+
+        val reqBody = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+        val playerReq = Request.Builder()
+            .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .post(reqBody)
+            .header("User-Agent", "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)")
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .build()
+
+        val respStr = runCatching {
+            httpClient.newCall(playerReq).execute().use { if (it.isSuccessful) it.body?.string() else null }
+        }.getOrNull() ?: return null
+
+        val root = runCatching { JSONObject(respStr) }.getOrNull() ?: return null
+        val streamingData = root.optJSONObject("streamingData") ?: return null
+        val videoDetails = root.optJSONObject("videoDetails")
+        val title = videoDetails?.optString("title", "").orEmpty().ifBlank { "YouTube #$videoId" }
+        val author = videoDetails?.optString("author", "").orEmpty().ifBlank { "YouTube" }
+        val durationSec = videoDetails?.optString("lengthSeconds", "0")?.toLongOrNull() ?: 0L
+        val thumbUrl = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+        val headers = mapOf("Referer" to "https://www.youtube.com/")
+
+        val scored = ArrayList<Triple<Int, MediaOption, String>>() // (score, option, uniqueKey)
+        val formats = streamingData.optJSONArray("formats")
+        if (formats != null) {
+            for (i in 0 until formats.length()) {
+                val f = formats.optJSONObject(i) ?: continue
+                val url = f.optString("url", "").trim()
+                val mime = f.optString("mimeType", "").lowercase(Locale.ROOT)
+                if (!url.startsWith("http") || !mime.contains("video/mp4")) continue
+                val h = minOf(f.optInt("width", 0).let { if (it > 0) it else 9999 }, f.optInt("height", 0))
+                val label = if (h >= 720) "HD ${h}p Gốc (MP4)" else "SD ${h.coerceAtLeast(360)}p (MP4)"
+                val sc = if (h >= 720) 1080 else 500
+                scored.add(
+                    Triple(
+                        sc,
+                        MediaOption(
+                            url = url,
+                            qualityLabel = label,
+                            extension = "mp4",
+                            mediaType = MediaType.VIDEO,
+                            isHighestQuality = false,
+                            isNoWatermark = true,
+                            customHeaders = headers
+                        ),
+                        url
+                    )
+                )
+            }
+        }
+
+        val adaptive = streamingData.optJSONArray("adaptiveFormats")
+        var bestAudioUrl: String? = null
+        var bestAudioBitrate = -1L
+        if (adaptive != null) {
+            for (i in 0 until adaptive.length()) {
+                val f = adaptive.optJSONObject(i) ?: continue
+                val url = f.optString("url", "").trim()
+                val mime = f.optString("mimeType", "").lowercase(Locale.ROOT)
+                if (!url.startsWith("http") || !mime.contains("audio/mp4")) continue
+                val br = f.optLong("bitrate", 64000L)
+                if (br > bestAudioBitrate) {
+                    bestAudioBitrate = br
+                    bestAudioUrl = url
+                }
+            }
+
+            if (!bestAudioUrl.isNullOrBlank()) {
+                for (i in 0 until adaptive.length()) {
+                    val f = adaptive.optJSONObject(i) ?: continue
+                    val url = f.optString("url", "").trim()
+                    val mime = f.optString("mimeType", "").lowercase(Locale.ROOT)
+                    if (!url.startsWith("http") || !mime.contains("video/mp4")) continue
+                    if (mime.contains("av01") || mime.contains("vp9") || mime.contains("vp09")) continue
+                    val w = f.optInt("width", 0)
+                    val h = f.optInt("height", 0)
+                    val shortSide = if (w > 0 && h > 0) minOf(w, h) else maxOf(w, h)
+                    val sc = when {
+                        shortSide >= 1080 -> 1220
+                        shortSide >= 720 -> 1020
+                        shortSide >= 480 -> 480
+                        else -> shortSide
+                    }
+                    val lbl = when {
+                        shortSide >= 1080 -> "Full HD 1080p (MP4)"
+                        shortSide >= 720 -> "HD 720p (MP4)"
+                        else -> "SD ${shortSide.coerceAtLeast(360)}p (MP4)"
+                    }
+                    scored.add(
+                        Triple(
+                            sc,
+                            MediaOption(
+                                url = url,
+                                qualityLabel = lbl,
+                                extension = "mp4",
+                                mediaType = MediaType.VIDEO,
+                                isHighestQuality = false,
+                                isNoWatermark = true,
+                                customHeaders = headers,
+                                audioUrl = bestAudioUrl
+                            ),
+                            url
+                        )
+                    )
+                }
+            }
+        }
+
+        if (scored.isEmpty() && bestAudioUrl.isNullOrBlank()) return null
+
+        val sorted = scored.sortedByDescending { it.first }.mapIndexed { idx, (_, opt, _) ->
+            opt.copy(isHighestQuality = (idx == 0))
+        }.toMutableList()
+
+        if (!bestAudioUrl.isNullOrBlank()) {
+            sorted.add(
+                MediaOption(
+                    url = bestAudioUrl,
+                    qualityLabel = "Âm thanh gốc (M4A)",
+                    extension = "m4a",
+                    mediaType = MediaType.AUDIO,
+                    isHighestQuality = sorted.isEmpty(),
+                    isNoWatermark = true,
+                    customHeaders = headers
+                )
+            )
+        }
+
+        if (sorted.isEmpty()) return null
+        return ExtractedMediaInfo(
+            originalUrl = originalInput,
+            cleanUrl = cleanUrl,
+            platform = SocialPlatform.YOUTUBE,
+            title = title,
+            author = author,
+            thumbnailUrl = thumbUrl,
+            durationSeconds = durationSec,
+            options = sorted
+        )
     }
 
     private data class FacebookEfgMeta(
@@ -3302,6 +3974,10 @@ class MultiPlatformExtractor(private val context: Context) {
                 SocialPlatform.INSTAGRAM -> extractInstagramDirect(pageUrl, cleanUrl)
                 SocialPlatform.X_TWITTER -> extractTwitterDirect(pageUrl, cleanUrl)
                 SocialPlatform.TIKTOK -> extractTikTokDirect(pageUrl, cleanUrl)
+                SocialPlatform.DOUYIN -> extractDouyinDirect(pageUrl, cleanUrl)
+                SocialPlatform.YOUTUBE -> extractYouTubeDirect(pageUrl, cleanUrl)
+                SocialPlatform.PINTEREST -> extractPinterestDirect(pageUrl, cleanUrl)
+                SocialPlatform.REDDIT -> extractRedditDirect(pageUrl, cleanUrl)
                 SocialPlatform.THREADS -> extractThreadsDirect(pageUrl, cleanUrl)
                 SocialPlatform.UNKNOWN -> null
             }

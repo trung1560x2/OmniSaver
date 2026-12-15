@@ -89,6 +89,10 @@ class AuthCookieStore(private val context: Context) {
             SocialPlatform.INSTAGRAM -> cookie.contains("sessionid=")
             SocialPlatform.X_TWITTER -> cookie.contains("auth_token=") || cookie.contains("twid=")
             SocialPlatform.TIKTOK -> cookie.contains("sessionid=") || cookie.contains("sid_tt=") || cookie.contains("uid_tt=")
+            SocialPlatform.DOUYIN -> cookie.contains("sessionid=") || cookie.contains("odin_tt=")
+            SocialPlatform.YOUTUBE -> cookie.contains("SAPISID=") || cookie.contains("SID=")
+            SocialPlatform.PINTEREST -> cookie.contains("_pinterest_sess=")
+            SocialPlatform.REDDIT -> cookie.contains("reddit_session=") || cookie.contains("token_v2=")
             SocialPlatform.THREADS -> cookie.contains("sessionid=")
             SocialPlatform.UNKNOWN -> false
         }
@@ -128,6 +132,10 @@ class AuthCookieStore(private val context: Context) {
             SocialPlatform.X_TWITTER -> "https://x.com/i/flow/login"
             SocialPlatform.INSTAGRAM -> "https://www.instagram.com/accounts/login/"
             SocialPlatform.TIKTOK -> "https://www.tiktok.com/login"
+            SocialPlatform.DOUYIN -> "https://www.douyin.com/"
+            SocialPlatform.YOUTUBE -> "https://accounts.google.com/"
+            SocialPlatform.PINTEREST -> "https://www.pinterest.com/login/"
+            SocialPlatform.REDDIT -> "https://www.reddit.com/login/"
             SocialPlatform.THREADS -> "https://www.threads.net/login"
             SocialPlatform.UNKNOWN -> "https://www.facebook.com/"
         }
@@ -154,6 +162,21 @@ class AuthCookieStore(private val context: Context) {
                 "https://www.tiktok.com",
                 "https://m.tiktok.com",
                 "https://vt.tiktok.com"
+            )
+            SocialPlatform.DOUYIN -> listOf(
+                "https://www.douyin.com",
+                "https://www.iesdouyin.com"
+            )
+            SocialPlatform.YOUTUBE -> listOf(
+                "https://www.youtube.com",
+                "https://m.youtube.com"
+            )
+            SocialPlatform.PINTEREST -> listOf(
+                "https://www.pinterest.com"
+            )
+            SocialPlatform.REDDIT -> listOf(
+                "https://www.reddit.com",
+                "https://old.reddit.com"
             )
             SocialPlatform.THREADS -> listOf(
                 "https://www.threads.net",
